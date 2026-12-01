@@ -1,0 +1,36 @@
+; Binds the Intel AX201 Bluetooth controller (USB 8087:0026) to Microsoft's inbox WinUSB
+; driver, so a user-mode stack (BTstack) can drive it. No driver binary of our own: only
+; winusb.sys (Microsoft-signed), so it loads with Secure Boot on. Undo with revert.ps1.
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGUID   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ProviderName%
+CatalogFile = ax201_winusb.cat
+DriverVer   = 11/29/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName% = USB_Install, USB\VID_8087&PID_0026&REV_0002
+%DeviceName% = USB_Install, USB\VID_8087&PID_0026
+
+[USB_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[USB_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[USB_Install.HW]
+AddReg = Dev_AddReg
+
+[Dev_AddReg]
+HKR,,DeviceInterfaceGUIDs,0x10000,"{6E1E1D4B-0D93-4C5B-9D3A-6B2E5B0F3A11}"
+
+[Strings]
+ProviderName = "Local BTstack test"
+DeviceName   = "Intel AX201 Bluetooth (WinUSB for BTstack)"

@@ -1,0 +1,41 @@
+// Icon and version information for LdacSource.exe and (with /d TRAY)
+// LdacSourceTray.exe. The icon comes from make-icon.ps1.
+#include <winver.h>
+#include "..\version.h"
+
+#ifdef TRAY
+#define APP_DESC "LdacSource tray app: LDAC Bluetooth audio for Windows"
+#define APP_NAME "LdacSourceTray"
+#else
+#define APP_DESC "LdacSource: LDAC Bluetooth audio for Windows (console)"
+#define APP_NAME "LdacSource"
+#endif
+
+1 ICON "LdacSource.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    LDAC_VER_MAJOR, LDAC_VER_MINOR, LDAC_VER_PATCH, 0
+ PRODUCTVERSION LDAC_VER_MAJOR, LDAC_VER_MINOR, LDAC_VER_PATCH, 0
+ FILEFLAGSMASK  0x3FL
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription",  APP_DESC
+            VALUE "FileVersion",      LDAC_VERSION
+            VALUE "InternalName",     APP_NAME
+            VALUE "OriginalFilename", APP_NAME ".exe"
+            VALUE "ProductName",      "LdacSource"
+            VALUE "ProductVersion",   LDAC_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
