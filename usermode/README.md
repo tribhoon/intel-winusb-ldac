@@ -172,7 +172,7 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.4.2). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.3). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -367,13 +367,25 @@ when walking away, yet dropped to 660k for some 350 blips of 30-40 ms that nobod
 At the far end there's a floor: around -25 the link doesn't always carry even AAC's 128 kbps, so
 no bitrate prevents dropouts there.
 
-AAC and SBC adapt the same way, always, up to the chosen bitrate:
+To turn it off: ⋯ → "Lower the bitrate when the link is weak or busy" (`--no-adaptive`, `Adaptive=0`
+in the ini). LDAC then stays at 990k (or the fixed bitrate chosen), AAC and SBC at theirs. Low
+latency fixes LDAC at 660k, so the item is greyed there.
+
+AAC and SBC adapt the same way, up to the chosen bitrate:
 
 - **AAC**: 160k from -15, 128k from -17, 96k (the least Windows' encoder does) from -20. The new
   encoder runs beside the old one until it has settled and takes over between two frames, about
   130 ms later. A packet holds one frame either way, so packets get shorter, not fewer.
 - **SBC**: two thirds of the headset's bitpool from -16, half from -19, 19 from -21 if that's
   lower. On the H1 that's 267, 195 and 153 kbps, and 54, 37 and 29 packets a second.
+
+## Headset buffer
+
+⋯ → "Headset buffer" sets how much audio the headset holds: Automatic, or 40 to 400 ms (`--lead`,
+or `BufferMs` in the ini, take any value from 20 to 500). More rides out longer radio stalls, and
+the sound comes that much later. A chosen value stays put: no automatic lead-in, and no growing at
+the edge of range. It and low latency (which sets 40 ms itself) turn each other off. Whether a
+headset really holds the largest values is up to the headset.
 
 ## Edge of range: a bigger buffer
 

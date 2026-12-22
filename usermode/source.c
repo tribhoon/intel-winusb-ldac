@@ -338,6 +338,9 @@ static uint32_t
 LdacQualityNow(void)
 {
     uint32_t q = g_Set.LdacQuality;
+    if (q == LDAC_QUALITY_AUTO && !g_Set.Adaptive) {
+        q = LDACBT_EQMID_HQ;
+    }
     return g_Set.LowLatency && (q == LDAC_QUALITY_AUTO || q == LDACBT_EQMID_HQ) ? LDACBT_EQMID_SQ : q;
 }
 
@@ -435,7 +438,7 @@ AacTable(uint32_t Kbps)
 static void
 TxAdaptive(TX *Tx, int Level)
 {
-    Tx->Abr = true;
+    Tx->Abr = g_Set.Adaptive;
     S.Abr.Level = Level;
     Tx->AbrNext = Tx->LastReport + TICKS_PER_MS * ABR_INTERVAL_MS;
 }
@@ -456,7 +459,7 @@ TxInit(TX *Tx, uint32_t Rate)
         Tx->FrameSamples = SBC_FRAME_SAMPLES;
         SbcTable();
         AbrReset(&S.Abr, &S.AbrTable, 0);
-        level = AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS);
+        level = g_Set.Adaptive ? AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS) : 0;
         Tx->Sbc = btstack_sbc_encoder_bluedroid_init_instance(&Tx->SbcCtx);
         if (Tx->Sbc->configure(&Tx->SbcCtx, SBC_MODE_STANDARD, S.SbcBlocks, S.SbcSubbands, S.SbcAlloc,
                                (uint16_t)Rate, S.SbcBitpool, S.SbcMode) != ERROR_CODE_SUCCESS) {
@@ -484,7 +487,7 @@ TxInit(TX *Tx, uint32_t Rate)
         uint32_t kbps = AacLinkKbps();
         AacTable(kbps);
         AbrReset(&S.Abr, &S.AbrTable, 0);
-        level = AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS);
+        level = g_Set.Adaptive ? AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS) : 0;
         Tx->FrameSamples = AAC_FRAME_SAMPLES;
         Tx->Aac = AacOpen(Rate, S.AbrTable.Kbps[level]);
         if (!Tx->Aac) {
@@ -847,7 +850,7 @@ LeadAdapt(void)
     }
     if (S.AutoLeadMs != old) {
         LOG("auto lead: %lu -> %lu ms (worst backlog %lu ms in %lu s of playback)%s", old, S.AutoLeadMs,
-            lagMs, secs, g_Set.LeadMs ? "; not in use, --lead is set" : "");
+            lagMs, secs, g_Set.LeadMs ? "; not in use, the buffer is fixed" : "");
     }
 }
 
@@ -968,7 +971,7 @@ PumpBegin(void)
     P.StatsOverflows = FifoOverflows(S.Fifo);
     P.CapDrops = 0;
     P.FixedWarned = false;
-    LOG("lead-in %lu ms%s", LeadNow(), g_Set.LeadMs ? " (--lead)" : g_Set.LowLatency ? " (low latency)" : " (auto)");
+    LOG("lead-in %lu ms%s", LeadNow(), g_Set.LeadMs ? " (fixed)" : g_Set.LowLatency ? " (low latency)" : " (auto)");
     RequestCanSend();
 }
 
@@ -1127,7 +1130,7 @@ static void
 PumpCapBacklog(uint32_t Level)
 {
     uint32_t capMs = g_Set.LowLatency ? LOW_LATENCY_CAP_MS : BACKLOG_CAP_MS;
-    uint32_t cap = P.Rate * capMs / 1000 + P.Extra, keep = P.Rate * P.LeadMs / 1000 + P.Extra;
+    uint32_t cap = P.Rate * max(capMs, P.LeadMs + 100) / 1000 + P.Extra, keep = P.Rate * P.LeadMs / 1000 + P.Extra;
     uint64_t now;
 
     if (!P.Bt || !P.Rate || Level <= cap) {
@@ -1138,7 +1141,7 @@ PumpCapBacklog(uint32_t Level)
     now = NowTicks();
     if (now - P.CapLoggedAt >= TICKS_PER_SEC) {
         LOG("send backlog over %u ms (radio stall): dropped %lu ms of stale audio to stay on time",
-            capMs + P.Extra * 1000 / P.Rate, (uint32_t)((uint64_t)P.CapDroppedFrames * 1000 / P.Rate));
+            cap * 1000 / P.Rate, (uint32_t)((uint64_t)P.CapDroppedFrames * 1000 / P.Rate));
         P.CapDroppedFrames = 0;
         P.CapLoggedAt = now;
     }
@@ -2260,6 +2263,52 @@ SourceSetLdacRate(uint32_t Rate)
 // Low-latency mode on/off. While streaming, the stream is suspended and
 // started again: a fresh START also empties the headset's own buffer, so the
 // new lead-in is what the headset holds.
+// The stream starts over (SUSPEND, START), and with it the headset's buffer.
+static void
+RestartStream(void)
+{
+    if (P.Bt && P.Active && S.Av == AvStreaming) {
+        PumpStopBt(true);
+        P.RetryBt = true;       // SenderPass starts it again once SUSPEND is through
+    }
+    SourcePublish();
+}
+
+void
+SourceSetAdaptive(bool On)
+{
+    if (On == g_Set.Adaptive) {
+        return;
+    }
+    g_Set.Adaptive = On;
+    LOG("adaptive bitrate %s", On ? "on" : "off");
+    if (On) {
+        S.LdacEqmid = LDACBT_EQMID_HQ;      // from the top
+    }
+    if (P.Bt && P.Active && S.Av == AvStreaming) {
+        PumpStart(P.Generation, P.Rate);    // fresh encoder, same stream
+    }
+    SourcePublish();
+}
+
+void
+SourceSetLead(uint32_t Ms)
+{
+    if (Ms) {
+        Ms = min(max(Ms, LEAD_FIXED_MIN_MS), LEAD_FIXED_MAX_MS);
+    }
+    if (Ms == g_Set.LeadMs) {
+        return;
+    }
+    g_Set.LeadMs = Ms;
+    if (Ms) {
+        LOG("headset's buffer set to %lu ms", Ms);
+    } else {
+        LOG("headset's buffer set to automatic");
+    }
+    RestartStream();
+}
+
 void
 SourceSetLowLatency(bool On)
 {
@@ -2268,12 +2317,8 @@ SourceSetLowLatency(bool On)
     }
     g_Set.LowLatency = On;
     LOG("low-latency mode %s%s", On ? "on: lead-in 40 ms, LDAC 660k" : "off",
-        On && g_Set.LeadMs ? " (but --lead is set and wins)" : "");
-    if (P.Bt && P.Active && S.Av == AvStreaming) {
-        PumpStopBt(true);
-        P.RetryBt = true;       // SenderPass starts it again once SUSPEND is through
-    }
-    SourcePublish();
+        On && g_Set.LeadMs ? " (but the fixed buffer wins)" : "");
+    RestartStream();
 }
 
 void

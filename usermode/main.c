@@ -236,6 +236,7 @@ PrintUsage(void)
            "                       Windows converts) or 48 (44.1/48 kHz)\n"
            "  --sbc                same as --codec sbc\n"
            "  --lead <ms>          fixed lead-in, 20-500 ms (default: auto, 60-120 ms)\n"
+           "  --no-adaptive        never lower the bitrate for a bad link (LDAC auto is then 990k)\n"
            "  --low-latency        lead-in 40 ms and LDAC 660k, for games and video\n"
            "  --warm <s>           keep the stream started this long after audio stops (default 10)\n"
            "  --mute-passthrough   muting the output doesn't silence the headset (its own volume sets\n"
@@ -269,6 +270,7 @@ EngineSetDefaults(void)
     g_Set.FastPair = true;
     g_Set.DefaultSwitch = true;
     g_Set.MuteSilences = true;
+    g_Set.Adaptive = true;
     g_Set.FlushMs = 500;
     g_Set.MaxInFlight = 0;          // 2 caps 990k below its 188 pkt/s on the H1 (measured)
 }
@@ -324,7 +326,7 @@ EngineParseArgs(int argc, char **argv, bool *List)
             i++;
         } else if (!strcmp(a, "--lead") && v) {
             g_Set.LeadMs = (uint32_t)atoi(v);
-            if (g_Set.LeadMs < 20 || g_Set.LeadMs > 500) {
+            if (g_Set.LeadMs < LEAD_FIXED_MIN_MS || g_Set.LeadMs > LEAD_FIXED_MAX_MS) {
                 return false;
             }
             i++;
@@ -341,6 +343,8 @@ EngineParseArgs(int argc, char **argv, bool *List)
             g_Set.FastPair = false;
         } else if (!strcmp(a, "--no-hfp")) {
             g_Set.Hfp = false;
+        } else if (!strcmp(a, "--no-adaptive")) {
+            g_Set.Adaptive = false;
         } else if (!strcmp(a, "--low-latency")) {
             g_Set.LowLatency = true;
         } else if (!strcmp(a, "--btlog")) {
@@ -907,6 +911,20 @@ RunCommands(void *Ctx)
                 SourceSetLowLatency(cmds[i].Arg != 0);
             } else {
                 g_Set.LowLatency = cmds[i].Arg != 0;
+            }
+            break;
+        case CmdAdaptive:
+            if (g_SourceReady) {
+                SourceSetAdaptive(cmds[i].Arg != 0);
+            } else {
+                g_Set.Adaptive = cmds[i].Arg != 0;
+            }
+            break;
+        case CmdLead:
+            if (g_SourceReady) {
+                SourceSetLead((uint32_t)cmds[i].Arg);
+            } else {
+                g_Set.LeadMs = (uint32_t)cmds[i].Arg;
             }
             break;
         case CmdMuteSilences:

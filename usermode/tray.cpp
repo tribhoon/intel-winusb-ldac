@@ -49,7 +49,8 @@
 enum { IDM_SHOW = 100, IDM_TOGGLE, IDM_LOG, IDM_FOLDER, IDM_AUTOSTART, IDM_NOTIFY, IDM_GIVEBACK, IDM_USELDAC,
        IDM_RESTART, IDM_QUIT, IDM_Q_AUTO, IDM_Q_HQ, IDM_Q_SQ, IDM_Q_MQ, IDM_CODEC_LDAC, IDM_CODEC_SBC,
        IDM_DEV_DEFAULT, IDM_CONNECT_ONLY, IDM_DISCONNECT_ONLY, IDM_CODEC_AAC, IDM_AAC_96, IDM_AAC_128,
-       IDM_AAC_160, IDM_AAC_192, IDM_RATE_AUTO, IDM_RATE_96, IDM_RATE_48, IDM_SCAN, IDM_LOWLAT, IDM_MUTESIL, IDM_STARTMENU, IDM_DEV_BASE = 200,
+       IDM_AAC_160, IDM_AAC_192, IDM_RATE_AUTO, IDM_RATE_96, IDM_RATE_48, IDM_SCAN, IDM_LOWLAT, IDM_MUTESIL, IDM_STARTMENU, IDM_ADAPTIVE,
+       IDM_BUF_BASE = 180, IDM_DEV_BASE = 200,      // IDM_BUF_BASE + index into g_BufferMs
        IDM_HS_BASE = 300, IDM_FORGET_BASE = 340 };
 enum { HIT_NONE = -1, HIT_PRIMARY = 1, HIT_LOG, HIT_MORE, HIT_OUTPUT, HIT_QUALITY, HIT_CODEC, HIT_HEADSET };
 #define SCAN_SECONDS       10
@@ -106,6 +107,8 @@ static struct {
     uint32_t AacKbps;
     uint32_t LdacRate;           // LDAC_RATE_*
     bool     LowLatency;
+    bool     Adaptive;
+    uint32_t BufferMs;           // 0 automatic
     bool     MuteSilences;
     bool     Notify;
     char     HeadsetName[64];
@@ -202,6 +205,16 @@ Unremember(const char *Addr)
     }
 }
 
+// The headset buffer menu: 0 = automatic.
+static const uint32_t g_BufferMs[] = { 0, 40, 60, 100, 150, 200, 300, 400 };
+
+// LDAC's bitrate setting as it works out: without adapting, Adaptive is 990k.
+static uint32_t
+QualityInUse(void)
+{
+    return g_Ui.Quality == LDAC_QUALITY_AUTO && !g_Ui.Adaptive ? 0 : g_Ui.Quality;
+}
+
 static void
 SaveIni(void)
 {
@@ -219,6 +232,12 @@ SaveIni(void)
                                g_Ui.LdacRate == LDAC_RATE_48 ? "48" : "auto", path);
     WritePrivateProfileStringA(INI_SECTION, "Notifications", g_Ui.Notify ? "1" : "0", path);
     WritePrivateProfileStringA(INI_SECTION, "LowLatency", g_Ui.LowLatency ? "1" : "0", path);
+    WritePrivateProfileStringA(INI_SECTION, "Adaptive", g_Ui.Adaptive ? "1" : "0", path);
+    {
+        char k[16];
+        snprintf(k, sizeof(k), "%u", g_Ui.BufferMs);
+        WritePrivateProfileStringA(INI_SECTION, "BufferMs", k, path);
+    }
     WritePrivateProfileStringA(INI_SECTION, "MuteSilences", g_Ui.MuteSilences ? "1" : "0", path);
     WritePrivateProfileStringA(INI_SECTION, "HeadsetName", g_Ui.HeadsetName, path);
     WritePrivateProfileStringA(INI_SECTION, "Headset", g_Ui.HeadsetAddr, path);
@@ -267,6 +286,11 @@ LoadIni(void)
     g_Set.LdacRate = !strcmp(v, "96") ? LDAC_RATE_96 : !strcmp(v, "48") ? LDAC_RATE_48 : LDAC_RATE_AUTO;
     g_Ui.Notify = GetPrivateProfileIntA(INI_SECTION, "Notifications", 1, path) != 0;
     g_Set.LowLatency = GetPrivateProfileIntA(INI_SECTION, "LowLatency", 0, path) != 0;
+    g_Set.Adaptive = GetPrivateProfileIntA(INI_SECTION, "Adaptive", 1, path) != 0;
+    g_Set.LeadMs = GetPrivateProfileIntA(INI_SECTION, "BufferMs", 0, path);
+    if (g_Set.LeadMs) {
+        g_Set.LeadMs = min(max(g_Set.LeadMs, LEAD_FIXED_MIN_MS), LEAD_FIXED_MAX_MS);
+    }
     g_Set.MuteSilences = GetPrivateProfileIntA(INI_SECTION, "MuteSilences", 1, path) != 0;
     GetPrivateProfileStringA(INI_SECTION, "HeadsetName", "", g_Ui.HeadsetName, sizeof(g_Ui.HeadsetName), path);
     GetPrivateProfileStringA(INI_SECTION, "Headset", "", v, sizeof(v), path);
@@ -958,12 +982,12 @@ Layout(HDC Dc)
                       g_St.SbcMaxKbps;
         swprintf(aac, ARRAYSIZE(aac), L"%u kbps%s", ak, ak == AacHeadsetKbps() ? L" (headset max)" : L"");
         if (sk) {
-            swprintf(sbc, ARRAYSIZE(sbc), L"%u kbps (%s)", sk, g_St.SbcHeadsetMax ? L"headset max" : L"fixed");
+            swprintf(sbc, ARRAYSIZE(sbc), L"%u kbps (%s)", sk, sk * 10 < g_St.SbcMaxKbps * 9 ? L"lowered, weak link" : g_St.SbcHeadsetMax ? L"headset max" : L"fixed");
         } else {
             swprintf(sbc, ARRAYSIZE(sbc), L"SBC (fixed)");
         }
         Row(x0, x1, y, HIT_QUALITY, L"Bitrate", bc == CODEC_PREF_SBC ? sbc : bc == CODEC_PREF_AAC ? aac :
-            QualityName(g_Ui.Quality), bc != CODEC_PREF_SBC);
+            QualityName(QualityInUse()), bc != CODEC_PREF_SBC);
     }
     y += S(6);
     it = Add(DK_LINE, x0, y, x1, y + 1);
@@ -1398,6 +1422,14 @@ SetDevice(const char *Selector)
     }
 }
 
+// "Adapt the bitrate to the link": not while a fixed LDAC bitrate is in use.
+static bool
+AdaptiveTicked(void)
+{
+    return g_Ui.Adaptive && (BitrateCodec() != CODEC_PREF_LDAC ||
+                             (g_Ui.Quality == LDAC_QUALITY_AUTO && !g_Ui.LowLatency));
+}
+
 static void
 Command(int Id)
 {
@@ -1416,8 +1448,21 @@ Command(int Id)
     case IDM_STARTMENU: ToggleStartMenuLink(); break;
     case IDM_LOWLAT:
         g_Ui.LowLatency = !g_Ui.LowLatency;
+        if (g_Ui.LowLatency && g_Ui.BufferMs) {
+            g_Ui.BufferMs = 0;          // it brings its own 40 ms
+            EnginePost(CmdLead, 0, NULL);
+        }
         SaveIni();
         EnginePost(CmdLowLatency, g_Ui.LowLatency, NULL);
+        break;
+    case IDM_ADAPTIVE:
+        g_Ui.Adaptive = !AdaptiveTicked();
+        if (g_Ui.Adaptive && BitrateCodec() == CODEC_PREF_LDAC && g_Ui.Quality != LDAC_QUALITY_AUTO) {
+            g_Ui.Quality = LDAC_QUALITY_AUTO;       // a fixed LDAC bitrate was chosen
+            EnginePost(CmdQuality, (int)g_Ui.Quality, NULL);
+        }
+        SaveIni();
+        EnginePost(CmdAdaptive, g_Ui.Adaptive, NULL);
         break;
     case IDM_MUTESIL:
         g_Ui.MuteSilences = !g_Ui.MuteSilences;
@@ -1430,6 +1475,10 @@ Command(int Id)
     case IDM_QUIT:      Quit(true); break;
     case IDM_Q_AUTO: case IDM_Q_HQ: case IDM_Q_SQ: case IDM_Q_MQ:
         g_Ui.Quality = Id == IDM_Q_AUTO ? LDAC_QUALITY_AUTO : (uint32_t)(Id - IDM_Q_HQ);
+        if (Id == IDM_Q_AUTO && !g_Ui.Adaptive) {
+            g_Ui.Adaptive = true;
+            EnginePost(CmdAdaptive, 1, NULL);
+        }
         SaveIni();
         EnginePost(CmdQuality, (int)g_Ui.Quality, NULL);
         break;
@@ -1449,6 +1498,15 @@ Command(int Id)
         EnginePost(CmdAacKbps, (int)g_Ui.AacKbps, NULL);
         break;
     default:
+        if (Id >= IDM_BUF_BASE && Id < IDM_BUF_BASE + (int)ARRAYSIZE(g_BufferMs)) {
+            g_Ui.BufferMs = g_BufferMs[Id - IDM_BUF_BASE];
+            if (g_Ui.LowLatency) {
+                g_Ui.LowLatency = false;            // that sets the buffer itself: one or the other
+                EnginePost(CmdLowLatency, 0, NULL);
+            }
+            SaveIni();
+            EnginePost(CmdLead, (int)g_Ui.BufferMs, NULL);
+        }
         break;
     }
     InvalidateRect(g_Wnd, NULL, FALSE);
@@ -1458,6 +1516,38 @@ static void
 AppendMenuItem(HMENU M, UINT Id, const WCHAR *Text, bool Checked, bool Enabled = true)
 {
     AppendMenuW(M, MF_STRING | (Checked ? MF_CHECKED : 0) | (Enabled ? 0 : MF_GRAYED), Id, Text);
+}
+
+static void
+AppendBufferMenu(HMENU M)
+{
+    HMENU sub = CreatePopupMenu();
+    WCHAR t[80];
+    bool listed = false;
+    for (int i = 0; i < (int)ARRAYSIZE(g_BufferMs); i++) {
+        uint32_t ms = g_BufferMs[i];
+        if (!ms) {
+            swprintf(t, ARRAYSIZE(t), L"Automatic (60 to 120 ms, 200 when the signal is very weak)");
+        } else {
+            swprintf(t, ARRAYSIZE(t), L"%u ms%s", ms, ms == 40 ? L" (least delay, gaps more likely)" :
+                     ms == 400 ? L" (most robust, most delay)" : L"");
+        }
+        listed |= g_Ui.BufferMs == ms;
+        AppendMenuItem(sub, IDM_BUF_BASE + i, t, g_Ui.BufferMs == ms && !(g_Ui.LowLatency && !ms));
+        if (!ms) {
+            AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+        }
+    }
+    if (!listed) {              // set in the ini or with --lead
+        swprintf(t, ARRAYSIZE(t), L"%u ms", g_Ui.BufferMs);
+        AppendMenuItem(sub, 0, t, true, false);
+    }
+    if (g_Ui.BufferMs) {
+        swprintf(t, ARRAYSIZE(t), L"Headset buffer: %u ms", g_Ui.BufferMs);
+    } else {
+        swprintf(t, ARRAYSIZE(t), L"Headset buffer: %s", g_Ui.LowLatency ? L"low latency" : L"automatic");
+    }
+    AppendMenuW(M, MF_POPUP | MF_STRING, (UINT_PTR)sub, t);
 }
 
 // The adapter commands that fit the current state.
@@ -1733,8 +1823,8 @@ MenuForRow(int Hit)
                        ak == 96);
     } else if (Hit == HIT_QUALITY) {
         AppendMenuItem(m, IDM_Q_AUTO, L"Adaptive (up to 990 kbps, lower when the radio is busy)",
-                       g_Ui.Quality == LDAC_QUALITY_AUTO);
-        AppendMenuItem(m, IDM_Q_HQ, L"990 kbps fixed (best quality, stutters if the radio is busy)", g_Ui.Quality == 0);
+                       QualityInUse() == LDAC_QUALITY_AUTO);
+        AppendMenuItem(m, IDM_Q_HQ, L"990 kbps fixed (best quality, stutters if the radio is busy)", QualityInUse() == 0);
         AppendMenuItem(m, IDM_Q_SQ, L"660 kbps fixed", g_Ui.Quality == 1);
         AppendMenuItem(m, IDM_Q_MQ, L"330 kbps fixed (most robust)", g_Ui.Quality == 2);
     } else if (Hit == HIT_CODEC) {
@@ -1750,6 +1840,9 @@ MenuForRow(int Hit)
                        g_Ui.Codec == CODEC_PREF_LDAC);
     } else if (Hit == HIT_MORE) {
         AppendMenuItem(m, IDM_LOWLAT, L"Low latency (games, video: 40 ms lead-in, LDAC 660k)", g_Ui.LowLatency);
+        AppendMenuItem(m, IDM_ADAPTIVE, L"Lower the bitrate when the link is weak or busy", AdaptiveTicked(),
+                       !(g_Ui.LowLatency && BitrateCodec() == CODEC_PREF_LDAC));
+        AppendBufferMenu(m);
         AppendMenuItem(m, IDM_MUTESIL, L"Muting Windows silences the headset", g_Ui.MuteSilences);
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
         AppendAutostartItem(m);
@@ -2333,6 +2426,8 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
     g_Ui.LdacRate = g_Set.LdacRate;
     g_Ui.LowLatency = g_Set.LowLatency;
     g_Ui.MuteSilences = g_Set.MuteSilences;
+    g_Ui.Adaptive = g_Set.Adaptive;
+    g_Ui.BufferMs = g_Set.LeadMs;
 
     snprintf(g_Ui.HeadsetAddr, sizeof(g_Ui.HeadsetAddr), "%s", g_Set.RemoteAddr);
     Remember(g_Ui.HeadsetAddr, g_Ui.HeadsetName);

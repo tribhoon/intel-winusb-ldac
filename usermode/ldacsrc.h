@@ -63,6 +63,8 @@ uint32_t FifoOverflows(PCM_FIFO *F);
 // Settings (command line, see main.c Usage).
 #define LDAC_QUALITY_AUTO  3
 #define LEAD_AUTO_START_MS 100
+#define LEAD_FIXED_MIN_MS  20
+#define LEAD_FIXED_MAX_MS  500
 #define LEAD_AUTO_MIN_MS   60
 #define LEAD_AUTO_MAX_MS   120
 
@@ -83,7 +85,9 @@ typedef struct _SETTINGS {
     char     RemoteAddr[18];     // headset, "AA:BB:CC:DD:EE:FF"; "" = none chosen yet
     char     Device[256];        // render endpoint to mirror: "" = default, index or name part
     uint32_t LdacQuality;        // 0 HQ 990k, 1 SQ 660k, 2 MQ 330k, 3 = ABR (default)
-    uint32_t LeadMs;             // 0 = auto (default), else 20-500
+    uint32_t LeadMs;             // 0 = auto (default), else 20-500 (LEAD_FIXED_*)
+    bool     Adaptive;           // lower the bitrate when the link gets bad (default on); off: LDAC
+                                 // "auto" is a fixed 990k, AAC and SBC stay at theirs
     uint32_t WarmSeconds;        // keep the stream started this long after a pause (10)
     uint32_t Codec;              // CODEC_PREF_*
     uint32_t AacKbps;            // AAC bitrate: 96, 128, 160 or 192 (Media Foundation's choices)
@@ -178,6 +182,8 @@ void     SourceSetQuality(uint32_t Quality);             // LdacQuality value; r
 void     SourceSetCodec(uint32_t Codec);                 // CODEC_PREF_*; reconnects if that changes the codec
 void     SourceSetAacKbps(uint32_t Kbps);                // restarts the AAC encoder
 void     SourceSetLdacRate(uint32_t Rate);               // LDAC_RATE_*; reconnects if the rate changes
+void     SourceSetAdaptive(bool On);                     // fresh encoder if it's playing
+void     SourceSetLead(uint32_t Ms);                     // restarts the stream if it's playing
 void     SourceSetLowLatency(bool On);                   // restarts the stream if it's playing
 void     SourcePublish(void);                            // refresh the STATUS snapshot
 
@@ -314,6 +320,8 @@ typedef enum {
     CmdAacKbps,          // Arg: AAC bitrate in kbps
     CmdLdacRate,         // Arg: LDAC_RATE_*
     CmdLowLatency,       // Arg: 1 on, 0 off
+    CmdAdaptive,         // Arg: 1 on, 0 off
+    CmdLead,             // Arg: headset buffer in ms, 0 = automatic
     CmdMuteSilences,     // Arg: 1 on, 0 off
     CmdScan,             // Arg: seconds
 
