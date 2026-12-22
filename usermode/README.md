@@ -453,7 +453,8 @@ the dropouts.
 | `--sbc` | Same as `--codec sbc`. |
 | `--for <s>` | Exit cleanly after s seconds (scripts, tests). |
 | `--low-latency` | Lead-in 40 ms, LDAC 660k, stale audio dropped past 120 ms. See Low latency. |
-| `--lead <ms>` | Fixed lead-in, 20-500 ms. Default: auto, 60-120 ms. |
+| `--lead <ms>` | Fixed headset buffer (lead-in), 20-500 ms. Default: auto, 60-120 ms. See Headset buffer. |
+| `--no-adaptive` | Never lower the bitrate for a weak or busy link; LDAC auto is then 990k. |
 | `--warm <s>` | How long the stream stays started after audio stops. Default: 10. |
 | `--mute-passthrough` | Muting the mirrored output doesn't silence the headset; its own volume sets the level. |
 | `--no-avrcp` | Windows' volume stays digital; the headset's volume isn't driven. |
