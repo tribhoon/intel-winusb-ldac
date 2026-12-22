@@ -100,6 +100,7 @@ typedef struct _SETTINGS {
     bool     BtLog;              // BTstack info log lines into our log
     bool     DefaultSwitch;      // with --device: make it the default output while connected
     bool     MuteSilences;       // muting the mirrored output silences the headset (default on)
+    uint32_t FakeHangSeconds;    // tests: release a pretended hang this often (HangRelease)
     uint32_t FakeWeakSeconds;    // tests: this long after the first reading, pretend the signal is at -24
     uint32_t MaxInFlight;        // media packets the controller may hold at once; 0 = no limit (default)
     uint32_t FlushMs;            // automatic flush timeout (flushable packets); 0 = BTstack default

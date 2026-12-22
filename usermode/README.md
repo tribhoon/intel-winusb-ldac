@@ -185,7 +185,7 @@ The choice is `Adapter=` in the ini. LdacSource has one adapter at a time.
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.4.4). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.5). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -348,6 +348,13 @@ flushable, so LdacSource now does too (`--flush 500`). The first 19-minute run h
 BTstack sends packets flushable only through its "link watchdog", which also disconnects on
 every Flush Occurred event, so after 2.5 hours one dropped packet cost a reconnect. LdacSource
 cancels that disconnect, keeps the link and logs `controller dropped an audio packet ...`.
+
+Short ones remain. Most last about 160 ms and end by themselves. Some went on until the controller
+gave the stuck packet up at 500 ms, which is a clear hole in the sound (2026-12-23). So once
+nothing has been delivered for 190 ms, LdacSource has the controller drop the few packets it holds
+(`nothing delivered for ...` in the log), at most every 2 s and not with a very weak signal.
+A shorter `--flush` instead made things worse: at 80 ms, a slow spell of the radio turned into
+constant drops. `--fake-hang <s>` forces a release every s seconds, to test it.
 
 Should a stall still happen:
 

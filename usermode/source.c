@@ -1186,10 +1186,44 @@ InFlight(void)
     return g_AclTotal - free;
 }
 
+// The H1 now and then stops acknowledging, with a strong signal. Mostly for
+// about 160 ms, and then all is well by itself. Sometimes it goes on until the
+// controller gives the stuck packet up: --flush, 500 ms, a hole the headset's
+// buffer can't cover. So once nothing at all has got through for longer than the
+// short kind, have the controller drop what it holds (some 20 ms of audio), once.
+// A shorter flush timeout instead isn't an option: when the radio is just slow,
+// it throws away packets that would have arrived, and it never recovers.
+#define HANG_MS       190
+#define HANG_EVERY_MS 2000
+static uint64_t g_LastDone;         // the controller last reported a packet delivered
+static uint64_t g_LastRelease;
+
+static void
+HangRelease(void)
+{
+    uint64_t now = NowTicks(), since = max(g_LastDone, P.Start);
+    bool fake = g_Set.FakeHangSeconds && now - max(g_LastRelease, P.Start) > TICKS_PER_SEC * g_Set.FakeHangSeconds;
+    int held = InFlight();
+    if (!held) {
+        g_LastDone = now;           // nothing to wait for
+        return;
+    }
+    if (!P.Bt || g_AclHandle == 0xFFFF || !g_Set.FlushMs || now - g_LastRelease < TICKS_PER_MS * HANG_EVERY_MS ||
+        (now - since < TICKS_PER_MS * HANG_MS && !fake) || AbrVeryWeak(&S.Abr) ||
+        !hci_can_send_command_packet_now()) {
+        return;
+    }
+    g_LastRelease = now;
+    LOG("nothing delivered for %llu ms (RSSI %d): dropping the %d packets the controller is stuck on%s",
+        (now - since) / TICKS_PER_MS, g_LastRssi, held, fake ? " (--fake-hang)" : "");
+    hci_send_cmd(&hci_flush, g_AclHandle);
+}
+
 // main.c: HCI Number Of Completed Packets.
 void
 SourceOnPacketsCompleted(void)
 {
+    g_LastDone = NowTicks();
     if (P.WaitCompletion) {
         P.WaitCompletion = false;
         RequestCanSend();
@@ -1341,6 +1375,7 @@ SenderPass(void)
 
     if (P.Active) {
         if (P.Bt) {
+            HangRelease();
             level = FifoLevel(S.Fifo);
             P.FifoMin = min(P.FifoMin, level);
             P.FifoMax = max(P.FifoMax, level);
