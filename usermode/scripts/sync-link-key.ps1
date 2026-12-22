@@ -294,8 +294,8 @@ function Get-WindowsLinkKey([byte[]] $adapter, [byte[]] $device) {
 }
 
 function Get-AdapterService {
-    # 'BTHUSB' while Windows' stack owns the (Intel) adapter, 'WinUSB' while LdacSource can use it.
-    $d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\VID_8087&PID_*' -and $_.Service -in 'BTHUSB', 'WinUSB' } | Select-Object -First 1
+    # 'BTHUSB' while Windows' stack owns the adapter, 'WinUSB' while LdacSource can use it.
+    $d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\VID_*' -and $_.CompatibleID -contains 'USB\Class_E0&SubClass_01&Prot_01' -and $_.Service -in 'BTHUSB', 'WinUSB' } | Sort-Object { $_.Service -ne 'WinUSB' } | Select-Object -First 1
     if (-not $d) { return $null }
     (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue).Data
 }

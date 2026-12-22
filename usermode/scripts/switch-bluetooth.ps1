@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Hands the Intel Bluetooth adapter to LdacSource (WinUSB) or back to Windows, with the
+  Hands the Bluetooth adapter to LdacSource (WinUSB) or back to Windows, with the
   headset's link key copied along so neither side needs to pair again.
 
 .DESCRIPTION
@@ -16,6 +16,7 @@
 #>
 param(
     [Parameter(Mandatory)] [ValidateSet('LdacSource', 'Windows')] [string] $To,
+    [string] $Adapter,        # its USB ID, like 8087:0026 (default: LdacSource's, else an Intel one)
     [string] $WinUsbDir       # default: ..\winusb (Windows PowerShell 5.1 has no $PSScriptRoot in param defaults here)
 )
 $ErrorActionPreference = 'Stop'
@@ -32,10 +33,10 @@ try {
     $sync = Join-Path $PSScriptRoot 'sync-link-key.ps1'
     if ($To -eq 'LdacSource') {
         try { & $sync } catch { Write-Warning "link key not copied to LdacSource: $_" }
-        & (Join-Path $WinUsbDir 'install.ps1')
+        & (Join-Path $WinUsbDir 'install.ps1') -Adapter $Adapter -NoPrompt
     } else {
         try { & $sync -ToWindows } catch { Write-Warning "link key not copied to Windows: $_" }
-        & (Join-Path $WinUsbDir 'revert.ps1')
+        & (Join-Path $WinUsbDir 'revert.ps1') -Adapter $Adapter
     }
     Write-Host "Bluetooth adapter handed to $To."
 } catch {

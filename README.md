@@ -35,11 +35,11 @@ output (WASAPI loopback, Steam Streaming Speakers recommended).
 | Intel 9260, 9560, 8260, 8265 | Untested. Add the firmware file ([how](firmware/README.md)). |
 | Intel AX210, AX211, BE200 | Untested. Newer firmware loading, written from how Linux does it. Add the firmware file. |
 | Intel 7265, 3168 | Untested. Run from their built-in firmware, without Intel's patches. |
-| Other USB adapters (CSR and similar) | Untested. Must work without a firmware download, so most Realtek and MediaTek ones won't. Put it on WinUSB yourself with [Zadig](https://zadig.akeo.ie). |
+| Other USB adapters (CSR and similar) | Untested. Must work without a firmware download, so most Realtek and MediaTek ones won't. Choose it in the tray (⋯ → "Bluetooth adapter") or with `install.ps1`. |
 
-The tray moves Intel adapters to WinUSB and back by itself. Others stay on WinUSB until you undo
-it in Device Manager, and Quit leaves them there. With several adapters, one already on WinUSB is
-used, else an Intel one. Adapters that Windows shows as part of a composite USB device don't work.
+The tray moves the adapter to WinUSB and back. With several, choose one under ⋯ → "Bluetooth
+adapter"; otherwise one already on WinUSB is used, else an Intel one. Other makes are only taken
+once you choose them. One you put on WinUSB yourself (with Zadig, say) stays there on Quit. Adapters that Windows shows as part of a composite USB device don't work.
 
 If you try one that isn't an AX201, please open an issue with `out\LdacSource.log`, whether it
 works or not.

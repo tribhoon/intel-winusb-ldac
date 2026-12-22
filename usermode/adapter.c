@@ -1,9 +1,8 @@
 // LdacSource: the PC's USB Bluetooth adapter: which one, and whose driver is on it.
 //
 // Any adapter that says it's one (USB class E0/01/01) counts. BTstack opens
-// the one on WinUSB. The tray can move Intel's between WinUSB and Windows by
-// itself (winusb\ax201_winusb.inf lists them); others are put on WinUSB by
-// hand, with Zadig for example, and stay there.
+// the one on WinUSB. The tray moves it between WinUSB and Windows
+// (winusb\install.ps1, revert.ps1): Intel's by itself, others once chosen.
 #include <windows.h>
 #include <setupapi.h>
 #include <stdio.h>
@@ -11,6 +10,7 @@
 #include <wchar.h>
 #include "ldacsrc.h"
 
+#define OUR_PROVIDER L"Local BTstack test"      // the INFs' ProviderName
 #define BT_CLASS_ID L"USB\\CLASS_E0&SUBCLASS_01&PROT_01"
 
 static bool
@@ -32,26 +32,35 @@ HasId(HDEVINFO H, SP_DEVINFO_DATA *D, DWORD Property, const WCHAR *Id, WCHAR *Fi
     return false;
 }
 
-// The adapter to use: one on WinUSB already, else an Intel one, else any.
-// False (and Owner ADAPTER_NONE) if there's none.
-bool
-AdapterFind(ADAPTER *A)
+static volatile LONG g_Preferred;       // VID << 16 | PID, 0 = none chosen
+
+void
+AdapterPrefer(uint16_t Vid, uint16_t Pid)
+{
+    InterlockedExchange(&g_Preferred, (LONG)((uint32_t)Vid << 16 | Pid));
+}
+
+// The Bluetooth adapters present, the one to use first: one on WinUSB
+// already, else the chosen one, else an Intel one, else any.
+int
+AdapterList(ADAPTER *List, int Max)
 {
     HDEVINFO h = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    uint32_t preferred = (uint32_t)g_Preferred;
     SP_DEVINFO_DATA d;
     DWORD i;
-    int best = 0;
+    int n = 0, best = 0, first = 0;
 
-    memset(A, 0, sizeof(*A));
     if (h == INVALID_HANDLE_VALUE) {
-        return false;
+        return 0;
     }
     d.cbSize = sizeof(d);
-    for (i = 0; SetupDiEnumDeviceInfo(h, i, &d); i++) {
-        WCHAR hw[256] = { 0 }, svc[64] = { 0 }, *v, *p;
+    for (i = 0; n < Max && SetupDiEnumDeviceInfo(h, i, &d); i++) {
+        WCHAR hw[256] = { 0 }, svc[64] = { 0 }, mfg[64] = { 0 }, *v, *p;
         unsigned vid, pid;
         int score;
-        bool winusb;
+        bool winusb, chosen;
+        ADAPTER *a = &List[n];
 
         if (!HasId(h, &d, SPDRP_COMPATIBLEIDS, BT_CLASS_ID, NULL, 0)) {
             continue;
@@ -65,21 +74,42 @@ AdapterFind(ADAPTER *A)
             continue;
         }
         SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_SERVICE, NULL, (BYTE *)svc, sizeof(svc) - 2, NULL);
+        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_MFG, NULL, (BYTE *)mfg, sizeof(mfg) - 2, NULL);
         winusb = !_wcsicmp(svc, L"WinUSB");
-        score = 1 + (winusb ? 2 : 0) + (vid == USB_VID_INTEL ? 1 : 0);
+        chosen = preferred == (vid << 16 | pid);
+        memset(a, 0, sizeof(*a));
+        a->Owner = winusb ? ADAPTER_WINUSB : ADAPTER_WINDOWS;
+        a->Vid = (uint16_t)vid;
+        a->Pid = (uint16_t)pid;
+        a->Switchable = vid == USB_VID_INTEL || chosen || !wcscmp(mfg, OUR_PROVIDER);
+        snprintf(a->Name, sizeof(a->Name), "%s (USB %04X:%04X)", AdapterModel(a->Vid, a->Pid), a->Vid, a->Pid);
+        score = 1 + (winusb ? 4 : 0) + (chosen ? 2 : 0) + (vid == USB_VID_INTEL ? 1 : 0);
         if (score > best) {
             best = score;
-            A->Owner = winusb ? ADAPTER_WINUSB : ADAPTER_WINDOWS;
-            A->Vid = (uint16_t)vid;
-            A->Pid = (uint16_t)pid;
-            A->Switchable = vid == USB_VID_INTEL;
+            first = n;
         }
+        n++;
     }
     SetupDiDestroyDeviceInfoList(h);
-    if (best) {
-        snprintf(A->Name, sizeof(A->Name), "%s (USB %04X:%04X)", AdapterModel(A->Vid, A->Pid), A->Vid, A->Pid);
+    if (first) {
+        ADAPTER t = List[0];
+        List[0] = List[first];
+        List[first] = t;
     }
-    return best != 0;
+    return n;
+}
+
+// The adapter to use. False (and Owner ADAPTER_NONE) if there's none.
+bool
+AdapterFind(ADAPTER *A)
+{
+    ADAPTER list[MAX_ADAPTERS];
+    int n = AdapterList(list, MAX_ADAPTERS);
+    memset(A, 0, sizeof(*A));
+    if (n) {
+        *A = list[0];
+    }
+    return n != 0;
 }
 
 const char *

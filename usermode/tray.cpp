@@ -51,7 +51,7 @@ enum { IDM_SHOW = 100, IDM_TOGGLE, IDM_LOG, IDM_FOLDER, IDM_AUTOSTART, IDM_NOTIF
        IDM_DEV_DEFAULT, IDM_CONNECT_ONLY, IDM_DISCONNECT_ONLY, IDM_CODEC_AAC, IDM_AAC_96, IDM_AAC_128,
        IDM_AAC_160, IDM_AAC_192, IDM_RATE_AUTO, IDM_RATE_96, IDM_RATE_48, IDM_SCAN, IDM_LOWLAT, IDM_MUTESIL, IDM_STARTMENU, IDM_ADAPTIVE,
        IDM_BUF_BASE = 180, IDM_DEV_BASE = 200,      // IDM_BUF_BASE + index into g_BufferMs
-       IDM_HS_BASE = 300, IDM_FORGET_BASE = 340 };
+       IDM_ADAPTER_BASE = 280, IDM_HS_BASE = 300, IDM_FORGET_BASE = 340 };
 enum { HIT_NONE = -1, HIT_PRIMARY = 1, HIT_LOG, HIT_MORE, HIT_OUTPUT, HIT_QUALITY, HIT_CODEC, HIT_HEADSET };
 #define SCAN_SECONDS       10
 #define COPYDATA_HEADSET   0x4C445331      // WM_COPYDATA: --headset <addr>
@@ -111,6 +111,7 @@ static struct {
     uint32_t BufferMs;           // 0 automatic
     bool     MuteSilences;
     bool     Notify;
+    char     Adapter[10];        // the chosen adapter's USB ID, "8087:0026"; "" = none chosen
     char     HeadsetName[64];
     char     HeadsetAddr[18];    // the chosen headset
 } g_Ui;
@@ -205,6 +206,9 @@ Unremember(const char *Addr)
     }
 }
 
+static ADAPTER g_Adapters[MAX_ADAPTERS];       // as in the open menu
+static int     g_AdapterN;
+
 // The headset buffer menu: 0 = automatic.
 static const uint32_t g_BufferMs[] = { 0, 40, 60, 100, 150, 200, 300, 400 };
 
@@ -239,6 +243,9 @@ SaveIni(void)
         WritePrivateProfileStringA(INI_SECTION, "BufferMs", k, path);
     }
     WritePrivateProfileStringA(INI_SECTION, "MuteSilences", g_Ui.MuteSilences ? "1" : "0", path);
+    if (g_Ui.Adapter[0]) {
+        WritePrivateProfileStringA(INI_SECTION, "Adapter", g_Ui.Adapter, path);
+    }
     WritePrivateProfileStringA(INI_SECTION, "HeadsetName", g_Ui.HeadsetName, path);
     WritePrivateProfileStringA(INI_SECTION, "Headset", g_Ui.HeadsetAddr, path);
     {
@@ -292,6 +299,13 @@ LoadIni(void)
         g_Set.LeadMs = min(max(g_Set.LeadMs, LEAD_FIXED_MIN_MS), LEAD_FIXED_MAX_MS);
     }
     g_Set.MuteSilences = GetPrivateProfileIntA(INI_SECTION, "MuteSilences", 1, path) != 0;
+    GetPrivateProfileStringA(INI_SECTION, "Adapter", "", g_Ui.Adapter, sizeof(g_Ui.Adapter), path);
+    {
+        unsigned vid, pid;
+        if (sscanf(g_Ui.Adapter, "%4x:%4x", &vid, &pid) == 2) {
+            AdapterPrefer((uint16_t)vid, (uint16_t)pid);
+        }
+    }
     GetPrivateProfileStringA(INI_SECTION, "HeadsetName", "", g_Ui.HeadsetName, sizeof(g_Ui.HeadsetName), path);
     GetPrivateProfileStringA(INI_SECTION, "Headset", "", v, sizeof(v), path);
     if (strlen(v) == 17) {
@@ -366,8 +380,8 @@ AdapterOwner(void)
     return a.Owner;
 }
 
-// Can the switch scripts move it between WinUSB and Windows? (Intel's; others
-// were put on WinUSB by hand and stay there.)
+// May the tray move it between WinUSB and Windows by itself? (Not another make
+// that wasn't chosen here: that may not work, or was put on WinUSB by hand.)
 static bool
 AdapterSwitchable(void)
 {
@@ -1308,7 +1322,7 @@ JobThread(LPVOID Arg)
 {
     int job = (int)(INT_PTR)Arg, result;
     char script[MAX_PATH + 64];
-    WCHAR wscript[MAX_PATH + 64], params[MAX_PATH * 2];
+    WCHAR wscript[MAX_PATH + 64], params[MAX_PATH * 2], adapter[32] = L"";
     SHELLEXECUTEINFOW sei = { sizeof(sei) };
     DWORD code = 1;
     static const WCHAR *args[] = { L"-To LdacSource", L"-To Windows", L"", L"-Remove" };
@@ -1321,8 +1335,14 @@ JobThread(LPVOID Arg)
         PostMessageW(g_Wnd, WM_APP_SWITCH_DONE, job, SWITCH_NOSCRIPT);
         return 0;
     }
-    swprintf(params, ARRAYSIZE(params), L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" %s",
-             wscript, args[job]);
+    if (job == JOB_TO_LDAC || job == JOB_TO_WINDOWS) {
+        ADAPTER a;
+        if (AdapterFind(&a)) {
+            swprintf(adapter, ARRAYSIZE(adapter), L" -Adapter %04X:%04X", a.Vid, a.Pid);
+        }
+    }
+    swprintf(params, ARRAYSIZE(params), L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" %s%s",
+             wscript, args[job], adapter);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = L"runas";               // no prompt when we're elevated already
     sei.lpFile = L"powershell.exe";
@@ -1377,6 +1397,38 @@ StartJob(int Job)
 }
 
 static void StartSwitch(bool ToLdac) { StartJob(ToLdac ? JOB_TO_LDAC : JOB_TO_WINDOWS); }
+
+// Choose the adapter to use. Another make than Intel is asked about first.
+static bool
+ChooseAdapter(const ADAPTER *A)
+{
+    if (A->Vid != USB_VID_INTEL && !A->Switchable) {
+        WCHAR name[80], q[600];
+        Wide(A->Name, name, ARRAYSIZE(name));
+        swprintf(q, ARRAYSIZE(q), L"Use %s?\n\nOnly the Intel AX201 is tested. An adapter that gets firmware from its "
+                 L"Windows driver (most Realtek and MediaTek ones) won't work.\n\nWhile LdacSource has it, Windows "
+                 L"can't use it. If it doesn't work, \"Give Bluetooth back to Windows\" in the \x22EF menu undoes this.",
+                 name);
+        if (MessageBoxW(g_Wnd, q, L"LdacSource", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+            return false;
+        }
+    }
+    snprintf(g_Ui.Adapter, sizeof(g_Ui.Adapter), "%04X:%04X", A->Vid, A->Pid);
+    AdapterPrefer(A->Vid, A->Pid);
+    LOG("tray: adapter chosen: %s", A->Name);
+    SaveIni();
+    return true;
+}
+
+// "Use LdacSource": hand it the adapter.
+static void
+TakeAdapter(void)
+{
+    ADAPTER a;
+    if (!g_Switching && (!AdapterFind(&a) || a.Switchable || ChooseAdapter(&a))) {
+        StartSwitch(true);
+    }
+}
 
 // Quit: stop the engine, then (Rebind) give the adapter back to Windows'
 // own driver before exiting, so Windows has Bluetooth again.
@@ -1470,7 +1522,7 @@ Command(int Id)
         EnginePost(CmdMuteSilences, g_Ui.MuteSilences, NULL);
         break;
     case IDM_GIVEBACK:  GiveBack(); break;
-    case IDM_USELDAC:   StartSwitch(true); break;
+    case IDM_USELDAC:   TakeAdapter(); break;
     case IDM_RESTART:   Relaunch(); break;
     case IDM_QUIT:      Quit(true); break;
     case IDM_Q_AUTO: case IDM_Q_HQ: case IDM_Q_SQ: case IDM_Q_MQ:
@@ -1498,7 +1550,9 @@ Command(int Id)
         EnginePost(CmdAacKbps, (int)g_Ui.AacKbps, NULL);
         break;
     default:
-        if (Id >= IDM_BUF_BASE && Id < IDM_BUF_BASE + (int)ARRAYSIZE(g_BufferMs)) {
+        if (Id >= IDM_ADAPTER_BASE && Id < IDM_ADAPTER_BASE + g_AdapterN) {
+            ChooseAdapter(&g_Adapters[Id - IDM_ADAPTER_BASE]);
+        } else if (Id >= IDM_BUF_BASE && Id < IDM_BUF_BASE + (int)ARRAYSIZE(g_BufferMs)) {
             g_Ui.BufferMs = g_BufferMs[Id - IDM_BUF_BASE];
             if (g_Ui.LowLatency) {
                 g_Ui.LowLatency = false;            // that sets the buffer itself: one or the other
@@ -1548,6 +1602,29 @@ AppendBufferMenu(HMENU M)
         swprintf(t, ARRAYSIZE(t), L"Headset buffer: %s", g_Ui.LowLatency ? L"low latency" : L"automatic");
     }
     AppendMenuW(M, MF_POPUP | MF_STRING, (UINT_PTR)sub, t);
+}
+
+// "Bluetooth adapter": which one. Changed only while Windows has it.
+static void
+AppendAdapterMenu(HMENU M)
+{
+    HMENU sub = CreatePopupMenu();
+    WCHAR w[80], t[120];
+    bool can = g_St.State == LinkWindows && !g_Switching;
+    g_AdapterN = AdapterList(g_Adapters, MAX_ADAPTERS);
+    if (!g_AdapterN) {
+        AppendMenuItem(sub, 0, L"None found", false, false);
+    }
+    for (int i = 0; i < g_AdapterN; i++) {
+        Wide(g_Adapters[i].Name, w, ARRAYSIZE(w));
+        swprintf(t, ARRAYSIZE(t), L"%s%s", w, g_Adapters[i].Vid == USB_VID_INTEL ? L"" : L", untested");
+        AppendMenuItem(sub, IDM_ADAPTER_BASE + i, t, i == 0, i == 0 || can);
+    }
+    if (g_AdapterN > 1 && !can) {
+        AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+        AppendMenuItem(sub, 0, L"To change it, give Bluetooth back to Windows first", false, false);
+    }
+    AppendMenuW(M, MF_POPUP | MF_STRING, (UINT_PTR)sub, L"Bluetooth adapter");
 }
 
 // The adapter commands that fit the current state.
@@ -1849,6 +1926,7 @@ MenuForRow(int Hit)
         AppendMenuItem(m, IDM_NOTIFY, L"Notifications", g_Ui.Notify);
         AppendMenuItem(m, IDM_STARTMENU, L"Shortcut in the Start menu", StartMenuLinkExists());
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+        AppendAdapterMenu(m);
         AppendAdapterItems(m);
         AppendMenuItem(m, IDM_FOLDER, L"Open the LdacSource folder", false);
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -1902,7 +1980,7 @@ OnPrimary(void)
 {
     switch (g_St.State) {
     case LinkOff:       EnginePost(CmdConnect, 0, NULL); break;
-    case LinkWindows:   HideFlyout(); StartSwitch(true); break;
+    case LinkWindows:   HideFlyout(); TakeAdapter(); break;
     case LinkError:     Relaunch(); break;
     case LinkStarting:
     case LinkStopping:
@@ -2137,7 +2215,7 @@ WndProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
             SetState(LinkError, Lp == SWITCH_CANCELLED ?
                      "Not quit: the prompt was cancelled, so Windows still has no Bluetooth. Quit asks again; "
                      "Restart uses the adapter again." :
-                     "Not quit: giving Bluetooth back to Windows failed (is Intel's Bluetooth driver installed?). "
+                     "Not quit: giving Bluetooth back to Windows failed (is the adapter's own driver installed?). "
                      "See out\\switch-bluetooth.log. Quit tries again; Restart uses the adapter again.");
             Balloon(L"Bluetooth is still with LdacSource", L"Giving it back to Windows failed, so LdacSource stays open.");
             ShowFlyout();
@@ -2463,10 +2541,9 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
         ADAPTER a;
         char msg[200];
         AdapterFind(&a);
-        LOG("tray: %s is on Windows' driver, and only Intel adapters can be switched from here", a.Name);
-        snprintf(msg, sizeof(msg), "%s has Windows' driver. Put it on WinUSB yourself (with Zadig, see the README), "
-                 "then Restart.", a.Name);
-        SetState(LinkError, msg);
+        LOG("tray: %s is on Windows' driver and not chosen yet", a.Name);
+        snprintf(msg, sizeof(msg), "Windows has %s. It's untested with LdacSource; Use LdacSource tries it.", a.Name);
+        SetState(LinkWindows, msg);
     } else if (owner == ADAPTER_WINDOWS) {
         LOG("tray: the adapter is on Windows' Bluetooth driver%s", g_Elevated ? ": taking it" : "");
         SetState(LinkWindows, NULL);

@@ -215,10 +215,14 @@ enum { ADAPTER_NONE, ADAPTER_WINUSB, ADAPTER_WINDOWS };
 typedef struct {
     int      Owner;              // whose driver is on it
     uint16_t Vid, Pid;
-    bool     Switchable;         // winusb\install.ps1 can move it to WinUSB and back
+    bool     Switchable;         // the tray moves it between WinUSB and Windows without asking:
+                                 // Intel's, the chosen one, one our INF is on
     char     Name[64];           // "Intel AX201 (USB 8087:0026)"
 } ADAPTER;
-bool        AdapterFind(ADAPTER *A);
+#define MAX_ADAPTERS 8
+int         AdapterList(ADAPTER *List, int Max);         // the one to use first
+bool        AdapterFind(ADAPTER *A);                     // that one
+void        AdapterPrefer(uint16_t Vid, uint16_t Pid);   // the user's choice; 0, 0 = none
 const char *AdapterModel(uint16_t Vid, uint16_t Pid);
 
 // Intel firmware (intel_fw.c): opens the transport (a const hci_transport_t *)

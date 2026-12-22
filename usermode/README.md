@@ -58,8 +58,12 @@ one kernel call per controller event), connected and idle about 0.1%.
 
 ## Run
 
-1. Elevated: `usermode\winusb\install.ps1` moves the AX201 to WinUSB (or let the tray do it:
-   see Bluetooth hand-over and Adapter switching below).
+1. Elevated: `usermode\winusb\install.ps1` moves your Bluetooth adapter to WinUSB (or let the tray
+   do it: see Bluetooth hand-over and Adapter switching below). A single Intel adapter is taken
+   right away. With several adapters, or another make, it lists them and asks which one.
+   `-List` only shows them (no administrator needed), and `-Adapter 0A12:0001` (the USB ID from
+   that list) picks one without asking. Only the AX201 is tested; which others can work:
+   [the main README](../README.md#bluetooth-adapters).
    If Windows paired the headset since the last sync (see Pairing below), run
    `usermode\scripts\sync-link-key.ps1` too.
 2. Choose the Windows output to mirror. There's no virtual device without a kernel driver, so
@@ -152,11 +156,19 @@ area (Windows 11 may tuck it under ^; drag it onto the taskbar) and a flyout abo
 ## Adapter switching
 
 Everything is in this repo: `usermode\winusb\ax201_winusb.inf` binds Intel's adapters
-to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boot stays on.
+to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boot stays on. For any
+other adapter, `install.ps1` writes `out\winusb\ldacsource_winusb.inf`: the same, with only that
+adapter's USB ID in it.
+
+In the tray: ⋯ → "Bluetooth adapter" lists the adapters and chooses one, while Windows has
+Bluetooth (give it back first to change). Without a choice it uses one already on WinUSB, else an
+Intel one. It asks before trying another make, and never takes one by itself until it's chosen.
+The choice is `Adapter=` in the ini. LdacSource has one adapter at a time.
 
 - `winusb\install.ps1` (elevated) saves which INF Windows had on the adapter
   (`out\windows-bt-driver.txt`), builds `out\winusb\ax201_winusb.cat` with Inf2Cat, signs it,
-  adds the package to the driver store and forces it onto the adapter.
+  adds the package to the driver store and forces it onto the adapter. Without Inf2Cat it uses
+  the release zip's catalog (Intel) or makes one with PowerShell's `New-FileCatalog` (others).
 - Signing: PnP wants a signed catalog even for an INF that only uses winusb.sys. The script uses
   this PC's "LdacA2dp Test Signing" certificate if it's there, else creates "LdacSource WinUSB
   (this PC)" once (non-exportable key, LocalMachine) and trusts it in LocalMachine Root and
@@ -164,7 +176,8 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 - Tools: Inf2Cat.exe (WDK) and signtool.exe (SDK) from the portable toolchain's `nuget` folder
   (`-ToolsRoot` points elsewhere). Without signtool it signs with `Set-AuthenticodeSignature`.
 - `winusb\revert.ps1` (elevated) forces the saved INF back (or `-Inf`, or the newest Intel
-  `ibtusb.inf` in the driver store) and deletes our package. The saved one is the driver Windows
+  `ibtusb.inf` in the driver store; for other makes Windows' `bth.inf`) and deletes our package.
+  It takes the adapter LdacSource has; for one put on WinUSB by hand, pass `-Adapter VID:PID`. The saved one is the driver Windows
   had on the adapter, even if newer ones are in the store.
 - `scripts\switch-bluetooth.ps1 -To LdacSource|Windows` adds the link key copy around those two;
   it's what the tray runs.
@@ -172,7 +185,7 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.4.3). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.4). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -203,7 +216,10 @@ LdacSource closed:
 | --- | --- |
 | `sync-link-key.ps1 -Show` | Fingerprints of both keys and whether they match. Changes nothing. |
 | `sync-link-key.ps1` | Windows' key into BTstack's `out\btstack_<adapter>.tlv` (old file kept as `.tlv.bak`). |
-| `sync-link-key.ps1 -ToWindows` | BTstack's key into Windows' registry. Best run while the AX201 is still on WinUSB, before `revert.ps1`. |
+| `sync-link-key.ps1 -ToWindows` | BTstack's key into Windows' registry. Best run while the adapter is still on WinUSB, before `revert.ps1`. |
+
+After using a second adapter there are two `.tlv` files: pass `-Adapter <Bluetooth address>`. The
+tray's switch then skips the copy, and the headset has to be paired again on the other side.
 
 Once the two keys match, they stay matched until one stack pairs again, so this is a one-off:
 
