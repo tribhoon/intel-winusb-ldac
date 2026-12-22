@@ -150,6 +150,7 @@ bool     AacPut(AAC_ENC *E, const int16_t *Pcm, uint32_t Frames);
 uint32_t AacGet(AAC_ENC *E, uint8_t *Out, uint32_t Cap);   // one raw frame, 0 = none ready
 bool     AacHaveOutput(AAC_ENC *E);
 uint32_t AacKbps(AAC_ENC *E);
+void     AacSetKbps(AAC_ENC *E, uint32_t Kbps);    // while encoding, without a gap
 uint32_t AacSnapKbps(uint32_t Kbps);
 const char *CodecPrefName(uint32_t Codec);        // "ldac" / "aac" / "sbc"
 // One AAC frame as a LATM AudioMuxElement with its StreamMuxConfig (source.c).

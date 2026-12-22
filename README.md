@@ -10,7 +10,7 @@ output (WASAPI loopback, Steam Streaming Speakers recommended).
 
 *The tray flyout, opened from the icon by the clock.*
 
-- LDAC 990/660/330 kbps, or adaptive (follows signal strength and send backlog), 44.1 to 96 kHz; AAC-LC (Windows' own encoder); SBC.
+- LDAC 990/660/330 kbps, or adaptive (follows signal strength and send backlog; AAC and SBC adapt too), 44.1 to 96 kHz; AAC-LC (Windows' own encoder); SBC.
 - Tray flyout: headset, codec and bitrate (changeable while playing), live bitrate graph,
   signal, battery (HFP or Google Fast Pair), headset search and pairing.
 - AVRCP absolute volume (Windows' slider drives the headset) and the headset's media buttons.

@@ -172,7 +172,7 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.4.1). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.2). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -365,7 +365,15 @@ when walking away, yet dropped to 660k for some 350 blips of 30-40 ms that nobod
 | 30 ms blip every 5 s | stays at 660k | stays at 990k |
 
 At the far end there's a floor: around -25 the link doesn't always carry even AAC's 128 kbps, so
-no bitrate prevents dropouts there. AAC and SBC run at a fixed bitrate.
+no bitrate prevents dropouts there.
+
+AAC and SBC adapt the same way, always, up to the chosen bitrate:
+
+- **AAC**: 160k from -15, 128k from -17, 96k (the least Windows' encoder does) from -20. The new
+  encoder runs beside the old one until it has settled and takes over between two frames, about
+  130 ms later. A packet holds one frame either way, so packets get shorter, not fewer.
+- **SBC**: two thirds of the headset's bitpool from -16, half from -19, 19 from -21 if that's
+  lower. On the H1 that's 267, 195 and 153 kbps, and 54, 37 and 29 packets a second.
 
 ## Edge of range: a bigger buffer
 

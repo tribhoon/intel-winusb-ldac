@@ -27,6 +27,11 @@ struct AAC_ENC {
     uint32_t      QLen[AAC_QUEUE];
     uint32_t      QHead, QCount;
     uint32_t      Dropped;
+    uint32_t      Outs;                  // frames out so far
+    // Changing the bitrate: a second encoder is fed the same audio until it has
+    // settled, then takes over between two frames (AacSetKbps).
+    AAC_ENC      *Next;
+    uint32_t      NextAt;                // Outs of the old one a frame number of Next's is behind
 };
 
 static LONG g_MfStarted;
@@ -58,6 +63,7 @@ AacClose(AAC_ENC *E)
     if (!E) {
         return;
     }
+    AacClose(E->Next);
     if (E->Mft) {
         E->Mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         E->Mft->Release();
@@ -143,7 +149,7 @@ AacOpen(uint32_t Rate, uint32_t Kbps)
 extern "C" uint32_t
 AacKbps(AAC_ENC *E)
 {
-    return E ? E->Kbps : 0;
+    return !E ? 0 : E->Next ? E->Next->Kbps : E->Kbps;
 }
 
 // Collects whatever the MFT has ready into the queue.
@@ -183,6 +189,7 @@ Drain(AAC_ENC *E)
             BYTE *p = NULL;
             DWORD len = 0;
             if (SUCCEEDED(s->ConvertToContiguousBuffer(&cb)) && SUCCEEDED(cb->Lock(&p, NULL, &len))) {
+                E->Outs += len != 0;
                 if (len && len <= AAC_MAX_FRAME) {
                     if (E->QCount == AAC_QUEUE) {
                         // The sender fell far behind: drop the oldest.
@@ -207,9 +214,64 @@ Drain(AAC_ENC *E)
     }
 }
 
-// Feeds Frames stereo S16 frames.
+#define AAC_SETTLE 4        // frames a new encoder makes before its output is used
+
+// The new bitrate comes in some 6 frames (130 ms) later. Both encoders start
+// their frames at the same samples, so the decoder's overlap still adds up.
+extern "C" void
+AacSetKbps(AAC_ENC *E, uint32_t Kbps)
+{
+    if (!E || AacSnapKbps(Kbps) == AacKbps(E)) {
+        return;
+    }
+    AacClose(E->Next);
+    E->Next = NULL;
+    if (AacSnapKbps(Kbps) != E->Kbps) {
+        E->Next = AacOpen(E->Rate, Kbps);
+        E->NextAt = (uint32_t)(E->InFrames / AAC_FRAME_SAMPLES);
+    }
+}
+
+static bool PutOne(AAC_ENC *E, const int16_t *Pcm, uint32_t Frames);
+
+// Feeds Frames stereo S16 frames (AAC_FRAME_SAMPLES at a time).
 extern "C" bool
 AacPut(AAC_ENC *E, const int16_t *Pcm, uint32_t Frames)
+{
+    AAC_ENC *n = E->Next;
+
+    if (!PutOne(E, Pcm, Frames)) {
+        return false;
+    }
+    if (n) {
+        if (!PutOne(n, Pcm, Frames)) {
+            AacClose(n);
+            E->Next = NULL;
+            return true;        // stay with the old one
+        }
+        n->QCount = 0;          // same frames as the old one's, which go out
+        if (n->Outs >= AAC_SETTLE && n->Outs + E->NextAt == E->Outs) {
+            IMFTransform *mft = E->Mft;
+            E->Mft = n->Mft;
+            E->Kbps = n->Kbps;
+            E->OutCb = n->OutCb;
+            E->InFrames = n->InFrames;
+            E->Outs = n->Outs;
+            n->Mft = mft;
+            AacClose(n);
+            E->Next = NULL;
+        } else if (n->Outs >= 4 * AAC_SETTLE) {
+            LOG("AAC: the %lu kbps encoder isn't in step (%lu + %lu, %lu): staying at %lu", n->Kbps, n->Outs, E->NextAt,
+                E->Outs, E->Kbps);
+            AacClose(n);
+            E->Next = NULL;
+        }
+    }
+    return true;
+}
+
+static bool
+PutOne(AAC_ENC *E, const int16_t *Pcm, uint32_t Frames)
 {
     IMFSample *s = NULL;
     IMFMediaBuffer *b = NULL;

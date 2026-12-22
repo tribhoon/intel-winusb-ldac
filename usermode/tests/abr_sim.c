@@ -59,13 +59,13 @@ Run(const SC *S, bool Sony, bool Verbose)
     ldac_ABR_Init(sony, 20);
     AbrInit(&a);
     for (ms = STEP_MS; ms < S->End * 1000; ms += STEP_MS) {
-        double t = ms / 1000.0, pkt = 5.33 * 990 / AbrKbps[level], cap = At(S, t, false);
+        double t = ms / 1000.0, pkt = 5.33 * 990 / AbrLdac.Kbps[level], cap = At(S, t, false);
         bool stall = S->PeriodMs && ms > 3000 && ms % S->PeriodMs < (uint64_t)S->StallMs;
         int old = level;
         if (ms % 10 == 0) lag += 10;                      // a capture period comes in
         credit = stall ? credit : credit + cap * STEP_MS;  // bits
-        while (lag >= pkt && credit >= pkt * AbrKbps[level]) {
-            lag -= pkt; credit -= pkt * AbrKbps[level]; sentAudio += pkt;
+        while (lag >= pkt && credit >= pkt * AbrLdac.Kbps[level]) {
+            lag -= pkt; credit -= pkt * AbrLdac.Kbps[level]; sentAudio += pkt;
         }
         if (lag < pkt && credit > 4000) credit = 4000;
         if (lag > 300) { lag = lead; }
@@ -95,12 +95,12 @@ Run(const SC *S, bool Sony, bool Verbose)
         if (!level && old) backAt = t;
         if (level) below += 0.02;
         if (Verbose && level != old) {
-            printf("      %6.2f s  %d -> %d  (lag %.0f ms, link %.0f kbps, RSSI %.0f)%s%s\n", t, AbrKbps[old],
-                   AbrKbps[level], lag, cap, At(S, t, true), Sony ? "" : "  ", Sony ? "" : a.Why);
+            printf("      %6.2f s  %d -> %d  (lag %.0f ms, link %.0f kbps, RSSI %.0f)%s%s\n", t, AbrLdac.Kbps[old],
+                   AbrLdac.Kbps[level], lag, cap, At(S, t, true), Sony ? "" : "  ", Sony ? "" : a.Why);
         }
     }
     printf("   %-5s dry %5d ms, %2d steps down, %5.1f s below 990k, ends at %d%s", Sony ? "Sony" : "new", dry, drops,
-           below, AbrKbps[level], "");
+           below, AbrLdac.Kbps[level], "");
     if (backAt) printf(", back at 990k at %.1f s", backAt);
     if (!Sony) {
         bool ok = dry <= S->MaxDryMs && drops <= S->MaxDrops && !level && (!S->BackBy || backAt <= S->BackBy);

@@ -1,4 +1,4 @@
-// LdacSource: which LDAC bitrate the link can carry right now (Adaptive).
+// LdacSource: which bitrate the link can carry right now (LDAC Adaptive, AAC, SBC).
 //
 // Replaces Sony's ldac_ABR_Proc. That one knows only the send queue's length:
 // walking away it went down one step at a time and reached 330k after the
@@ -37,20 +37,39 @@
 #define UP_FAILED_MS        5000    // a step down this soon after one up: that bitrate failed
 #define UP_PROVEN_MS        10000   // held this long: it works
 
-const int AbrKbps[ABR_LEVELS] = { 990, 660, 492, 396, 330 };
-
 // The highest bitrate worth trying at a signal level. The controller's RSSI is
 // relative to its golden receive range: 0 inside it, negative below. Measured
 // (AX201, realme H1): 990k is clean down to about -10, the backlog reaches 50 ms
 // at 492k from -15 on, and at -18 330k is all that gets through.
-static const struct { int Rssi, Level; } g_Ceiling[] = {
-    { -10, 1 }, { -14, 2 }, { -17, 4 },
-};
+const ABR_TABLE AbrLdac = { 5, { 990, 660, 492, 396, 330 }, { 0, -10, -14, -17, -17 } };
+
+static void
+SetCeiling(ABR *A)
+{
+    int i, want = 0;
+    for (i = 1; i < A->T.Count; i++) {
+        int lift = i <= A->Ceiling ? RSSI_HYSTERESIS - 1 : 0;
+        if (A->Rssi <= A->T.Rssi[i] + lift) {
+            want = i;
+        }
+    }
+    if (want < A->Ceiling) {
+        A->FailLevel = -1;  // closer again: what failed out there may work here
+        A->ProbeMs = UP_PROBE_MS;
+        A->RangeBack = true;
+    }
+    A->Ceiling = want;
+}
 
 void
-AbrReset(ABR *A, int Level)
+AbrReset(ABR *A, const ABR_TABLE *T, int Level)
 {
     // The signal's history stays: it's the link's, not the stream's.
+    A->T = *T;
+    A->Ceiling = 0;
+    if (A->RssiRelative && A->RssiCount == 3) {
+        SetCeiling(A);
+    }
     A->Level = Level;
     A->TroubleAt = A->CleanAt = A->DownAt = A->UpAt = 0;
     A->Score = 0;
@@ -65,7 +84,7 @@ void
 AbrInit(ABR *A)
 {
     memset(A, 0, sizeof(*A));
-    AbrReset(A, 0);
+    AbrReset(A, &AbrLdac, 0);
 }
 
 static int
@@ -86,8 +105,6 @@ AbrLinkLost(ABR *A)
 void
 AbrRssi(ABR *A, uint64_t NowMs, int Rssi)
 {
-    int i, want = 0;
-
     if (Rssi < -100 || Rssi > 40) {
         return;             // no reading (the AX201 sometimes answers -128)
     }
@@ -111,18 +128,7 @@ AbrRssi(ABR *A, uint64_t NowMs, int Rssi)
     // The median: one odd reading doesn't move the bitrate.
     A->Rssi = Median3(A->RssiHist[0], A->RssiHist[1], A->RssiHist[2]);
     A->VeryWeak = A->Rssi <= RSSI_VERY_WEAK || (A->VeryWeak && A->Rssi < RSSI_NOT_VERY_WEAK);
-    for (i = 0; i < (int)(sizeof(g_Ceiling) / sizeof(g_Ceiling[0])); i++) {
-        int lift = g_Ceiling[i].Level <= A->Ceiling ? RSSI_HYSTERESIS : 0;
-        if (A->Rssi <= g_Ceiling[i].Rssi + lift - (lift ? 1 : 0)) {
-            want = g_Ceiling[i].Level;
-        }
-    }
-    if (want < A->Ceiling) {
-        A->FailLevel = -1;  // closer again: what failed out there may work here
-        A->ProbeMs = UP_PROBE_MS;
-        A->RangeBack = true;
-    }
-    A->Ceiling = want;
+    SetCeiling(A);
 }
 
 static bool
@@ -173,7 +179,7 @@ AbrUpdate(ABR *A, uint64_t Now, uint32_t LagMs, uint32_t NormalMs, uint32_t Lead
     uint32_t blip = LeadMs / 2 < BLIP_MIN_MS ? BLIP_MIN_MS : LeadMs / 2 > BLIP_MAX_MS ? BLIP_MAX_MS : LeadMs / 2;
     uint32_t sustained = SUSTAINED_MS, wait;
     bool weak = RssiKnown(A, Now) && A->Rssi <= RSSI_WEAK;
-    int ceiling = AbrCeiling(A, Now), old = A->Level, next;
+    int ceiling = AbrCeiling(A, Now), old = A->Level, next, last = A->T.Count - 1;
 
     A->LastAt = Now;
     dt = dt > 100 ? 100 : dt;
@@ -196,8 +202,8 @@ AbrUpdate(ABR *A, uint64_t Now, uint32_t LagMs, uint32_t NormalMs, uint32_t Lead
         A->HoldLow = LagMs < A->HoldLow ? LagMs : A->HoldLow;
         if (over < CLEAR_MS || Now - A->DownAt >= HOLD_MS) {
             A->Holding = false;
-        } else if (LagMs >= A->HoldLow + GROWING_MS && A->Level < ABR_LEVELS - 1) {
-            Down(A, Now, weak || A->Level >= 2 ? ABR_LEVELS - 1 : 2, LagMs, weak ? "weak signal, backlog" : "backlog");
+        } else if (LagMs >= A->HoldLow + GROWING_MS && A->Level < last) {
+            Down(A, Now, weak || A->Level >= 2 || last < 2 ? last : 2, LagMs, weak ? "weak signal, backlog" : "backlog");
             return true;
         } else {
             return false;
@@ -222,14 +228,14 @@ AbrUpdate(ABR *A, uint64_t Now, uint32_t LagMs, uint32_t NormalMs, uint32_t Lead
         A->TroubleAt = 0;
         A->Score = A->Score > dt / 2 ? A->Score - dt / 2 : 0;
     }
-    if (A->Level < ABR_LEVELS - 1 && (over >= blip || A->Score >= sustained)) {
+    if (A->Level < last && (over >= blip || A->Score >= sustained)) {
         // How much of the bitrate got through while the backlog built up.
         uint32_t t = A->TroubleAt ? (uint32_t)(Now - A->TroubleAt) : 0;
         uint32_t grown = LagMs > A->TroubleLag ? LagMs - A->TroubleLag : 0;
-        int carried = t > grown ? (int)((uint64_t)AbrKbps[A->Level] * (t - grown) / t) : 0;
-        int limit = weak ? ABR_LEVELS - 1 : A->Level + 2;
+        int carried = t > grown ? (int)((uint64_t)A->T.Kbps[A->Level] * (t - grown) / t) : 0;
+        int limit = weak ? last : A->Level + 2;
         next = A->Level + 1;
-        while (over >= blip && next < limit && next < ABR_LEVELS - 1 && AbrKbps[next] > carried) {
+        while (over >= blip && next < limit && next < last && A->T.Kbps[next] > carried) {
             next++;
         }
         Down(A, Now, next, LagMs, weak ? "weak signal, backlog" : "backlog");

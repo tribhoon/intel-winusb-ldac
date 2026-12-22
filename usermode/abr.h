@@ -1,4 +1,4 @@
-// LdacSource: Adaptive LDAC bitrate (abr.c).
+// LdacSource: adaptive bitrate (abr.c).
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,11 +7,19 @@
 extern "C" {
 #endif
 
-#define ABR_LEVELS 5                    // 990, 660, 492, 396, 330 kbps
-extern const int AbrKbps[ABR_LEVELS];
+#define ABR_LEVELS 5
+// A codec's bitrates, highest first, and the signal strength (RSSI) at which
+// each becomes the highest one worth trying (level 0: always).
+typedef struct {
+    int         Count;
+    int         Kbps[ABR_LEVELS];
+    int         Rssi[ABR_LEVELS];
+} ABR_TABLE;
+extern const ABR_TABLE AbrLdac;         // 990, 660, 492, 396, 330 kbps
 
 typedef struct {
-    int         Level;                  // index into AbrKbps
+    ABR_TABLE   T;
+    int         Level;                  // index into T.Kbps
     const char *Why;                    // the last change's reason, for the log
     // Signal.
     int         RssiHist[3], RssiNext, RssiCount;
@@ -35,7 +43,7 @@ typedef struct {
 } ABR;
 
 void AbrInit(ABR *A);
-void AbrReset(ABR *A, int Level);       // a new stream: keeps the signal's history
+void AbrReset(ABR *A, const ABR_TABLE *T, int Level);       // a new stream: keeps the signal's history
 void AbrLinkLost(ABR *A);
 void AbrRssi(ABR *A, uint64_t NowMs, int Rssi);
 bool AbrVeryWeak(const ABR *A);         // time for a bigger buffer, whatever the codec

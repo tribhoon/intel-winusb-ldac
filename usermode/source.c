@@ -52,7 +52,7 @@
 #define SBC_FRAME_SAMPLES 128   // 16 blocks x 8 subbands
 #define MAX_MTU         1024
 
-// Adaptive LDAC bitrate (abr.c): every ABR_INTERVAL_MS it gets the send
+// Adaptive bitrate (abr.c; LDAC on Adaptive, AAC and SBC always, up to what's set): every ABR_INTERVAL_MS it gets the send
 // backlog, i.e. the most PCM waiting in the FIFO since the last time, and what
 // always waits there: a capture period (ABR_SLACK_MS) and the packet being
 // gathered (5 ms at 990k, 16 ms at 330k). It also gets the signal strength.
@@ -161,6 +161,9 @@ static struct {
     uint32_t    AutoLeadMs;
     int         LdacEqmid;
     ABR         Abr;                    // Adaptive: outlives streams, so a new one knows the signal
+    ABR_TABLE   AbrTable;               // AAC, SBC: this stream's bitrates
+    uint8_t     SbcPools[ABR_LEVELS];   // SBC: ... as bitpools
+    uint8_t     SbcMinBitpool;          // the lowest the headset takes
     uint64_t    RssiNext;               // ticks: read the signal strength for it then
 
     btstack_timer_source_t Housekeep;
@@ -185,6 +188,7 @@ typedef struct {
     btstack_sbc_encoder_bluedroid_t SbcCtx;
     const btstack_sbc_encoder_t *Sbc;
     uint32_t    SbcFrameLen, SbcFramesPerPkt, SbcFrames;
+    uint8_t     SbcBitpool, SbcBitpoolNext;     // Next: from the next packet on
     uint16_t    Mtu;
     uint32_t    Rate;
     uint32_t    FrameSamples;           // samples per codec frame (RTP timestamp step)
@@ -370,6 +374,72 @@ AbrApply(TX *Tx, int Level)
     return g_LevelEqmid[at];
 }
 
+// From the next packet on, SBC goes out at this bitpool. Every SBC frame says
+// its own, so a decoder follows; the encoder's filters aren't touched.
+static void
+SbcUseBitpool(TX *Tx, uint8_t Bitpool)
+{
+    // A2DP spec 12.9 (the encoder only knows its length after the first frame).
+    uint32_t ch = S.SbcMode == SBC_CHANNEL_MODE_MONO ? 1 : 2;
+    uint32_t bits = (S.SbcMode == SBC_CHANNEL_MODE_MONO || S.SbcMode == SBC_CHANNEL_MODE_DUAL_CHANNEL) ?
+                    S.SbcBlocks * ch * Bitpool :
+                    (S.SbcMode == SBC_CHANNEL_MODE_JOINT_STEREO ? S.SbcSubbands : 0) + S.SbcBlocks * Bitpool;
+    Tx->SbcCtx.params.s16BitPool = Bitpool;
+    Tx->SbcBitpool = Tx->SbcBitpoolNext = Bitpool;
+    Tx->SbcFrameLen = 4 + (4 * S.SbcSubbands * ch) / 8 + (bits + 7) / 8;
+    Tx->SbcFramesPerPkt = min(15, (Tx->Mtu - RTP_HDR_LEN - MPL_LEN) / Tx->SbcFrameLen);
+}
+
+// SBC's steps down: two thirds and half of the headset's bitpool, and 19 if
+// that's still well below. Fewer packets each time (H1: 54, 37, 29 a second).
+static void
+SbcTable(void)
+{
+    static const int rssi[ABR_LEVELS] = { 0, -16, -19, -21, -21 };
+    uint8_t want[4], i, n = 1;
+    want[0] = S.SbcBitpool;
+    want[1] = (uint8_t)(S.SbcBitpool * 2 / 3);
+    want[2] = S.SbcBitpool / 2;
+    want[3] = 19;
+    S.SbcPools[0] = want[0];
+    S.AbrTable.Kbps[0] = (int)SbcJointKbps(want[0], 48000);
+    for (i = 1; i < 4; i++) {
+        uint8_t p = max(want[i], max(S.SbcMinBitpool, 16));
+        if (p + 3 <= S.SbcPools[n - 1]) {
+            S.SbcPools[n] = p;
+            S.AbrTable.Kbps[n] = (int)SbcJointKbps(p, 48000);
+            S.AbrTable.Rssi[n] = rssi[n];
+            n++;
+        }
+    }
+    S.AbrTable.Count = n;
+}
+
+// AAC's: what Windows' encoder offers below the chosen bitrate. A packet
+// carries one frame whatever its size, so they get shorter, not fewer.
+static void
+AacTable(uint32_t Kbps)
+{
+    static const struct { int Kbps, Rssi; } step[] = { { 160, -15 }, { 128, -17 }, { 96, -20 } };
+    int i, n = 1;
+    S.AbrTable.Kbps[0] = (int)Kbps;
+    for (i = 0; i < 3; i++) {
+        if (step[i].Kbps < (int)Kbps) {
+            S.AbrTable.Kbps[n] = step[i].Kbps;
+            S.AbrTable.Rssi[n++] = step[i].Rssi;
+        }
+    }
+    S.AbrTable.Count = n;
+}
+
+static void
+TxAdaptive(TX *Tx, int Level)
+{
+    Tx->Abr = true;
+    S.Abr.Level = Level;
+    Tx->AbrNext = Tx->LastReport + TICKS_PER_MS * ABR_INTERVAL_MS;
+}
+
 static bool
 TxInit(TX *Tx, uint32_t Rate)
 {
@@ -384,45 +454,45 @@ TxInit(TX *Tx, uint32_t Rate)
 
     if (Tx->Codec == A2DP_CODEC_SBC) {
         Tx->FrameSamples = SBC_FRAME_SAMPLES;
+        SbcTable();
+        AbrReset(&S.Abr, &S.AbrTable, 0);
+        level = AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS);
         Tx->Sbc = btstack_sbc_encoder_bluedroid_init_instance(&Tx->SbcCtx);
         if (Tx->Sbc->configure(&Tx->SbcCtx, SBC_MODE_STANDARD, S.SbcBlocks, S.SbcSubbands, S.SbcAlloc,
                                (uint16_t)Rate, S.SbcBitpool, S.SbcMode) != ERROR_CODE_SUCCESS) {
             LOG("SBC encoder configure failed (%lu Hz, bitpool %u)", Rate, S.SbcBitpool);
             return false;
         }
-        // A2DP spec 12.9 (the encoder only knows its length after the first frame).
-        {
-            uint32_t ch = S.SbcMode == SBC_CHANNEL_MODE_MONO ? 1 : 2;
-            uint32_t bits = (S.SbcMode == SBC_CHANNEL_MODE_MONO || S.SbcMode == SBC_CHANNEL_MODE_DUAL_CHANNEL) ?
-                            S.SbcBlocks * ch * S.SbcBitpool :
-                            (S.SbcMode == SBC_CHANNEL_MODE_JOINT_STEREO ? S.SbcSubbands : 0) + S.SbcBlocks * S.SbcBitpool;
-            Tx->SbcFrameLen = 4 + (4 * S.SbcSubbands * ch) / 8 + (bits + 7) / 8;
-        }
+        SbcUseBitpool(Tx, S.SbcPools[level]);
         if (Tx->Sbc->num_audio_frames(&Tx->SbcCtx) != SBC_FRAME_SAMPLES || !Tx->SbcFrameLen) {
             LOG("SBC encoder: unexpected frame shape (%u samples, %lu bytes)",
                 Tx->Sbc->num_audio_frames(&Tx->SbcCtx), Tx->SbcFrameLen);
             return false;
         }
-        Tx->SbcFramesPerPkt = min(15, (Tx->Mtu - RTP_HDR_LEN - MPL_LEN) / Tx->SbcFrameLen);
         if (!Tx->SbcFramesPerPkt) {
             LOG("SBC: MTU %u too small for a %lu-byte frame", Tx->Mtu, Tx->SbcFrameLen);
             return false;
         }
         LOG("SBC encoder ready: %lu Hz %s, bitpool %u, %lu-byte frames, %lu per packet (%lu kbps), MTU %u",
-            Rate, S.SbcMode == SBC_CHANNEL_MODE_JOINT_STEREO ? "joint stereo" : "stereo", S.SbcBitpool,
+            Rate, S.SbcMode == SBC_CHANNEL_MODE_JOINT_STEREO ? "joint stereo" : "stereo", Tx->SbcBitpool,
             Tx->SbcFrameLen, Tx->SbcFramesPerPkt, Tx->SbcFrameLen * 8 * Rate / SBC_FRAME_SAMPLES / 1000, Tx->Mtu);
+        TxAdaptive(Tx, level);
         return true;
     }
 
     if (Tx->Codec == A2DP_CODEC_AAC) {
         uint32_t kbps = AacLinkKbps();
+        AacTable(kbps);
+        AbrReset(&S.Abr, &S.AbrTable, 0);
+        level = AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS);
         Tx->FrameSamples = AAC_FRAME_SAMPLES;
-        Tx->Aac = AacOpen(Rate, kbps);
+        Tx->Aac = AacOpen(Rate, S.AbrTable.Kbps[level]);
         if (!Tx->Aac) {
             return false;
         }
         LOG("AAC encoder ready (Media Foundation): %lu Hz stereo, AAC-LC %lu kbps CBR%s, MTU %u",
             Rate, AacKbps(Tx->Aac), kbps < AacSnapKbps(g_Set.AacKbps) ? " (the headset's maximum)" : "", Tx->Mtu);
+        TxAdaptive(Tx, level);
         return true;
     }
 
@@ -434,6 +504,7 @@ TxInit(TX *Tx, uint32_t Rate)
     }
     if (autoQ) {
         // Out of range already: don't start with a bitrate that can't get through.
+        AbrReset(&S.Abr, &AbrLdac, 0);
         level = max(LevelFromEqmid(eqmid), AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS));
         eqmid = g_LevelEqmid[level];
     }
@@ -449,10 +520,8 @@ TxInit(TX *Tx, uint32_t Rate)
         return false;
     }
     if (autoQ) {
-        Tx->Abr = true;
         eqmid = AbrApply(Tx, level);
-        AbrReset(&S.Abr, LevelFromEqmid(eqmid));
-        Tx->AbrNext = Tx->LastReport + TICKS_PER_MS * ABR_INTERVAL_MS;
+        TxAdaptive(Tx, LevelFromEqmid(eqmid));
     }
     S.LdacEqmid = eqmid;
     LOG("LDAC encoder v%06X ready: %lu Hz, quality %d (%s%s), MTU %u",
@@ -617,7 +686,11 @@ TxPush(TX *Tx, const int16_t *Pcm, bool *Sent)
         return TxAacSend(Tx, Sent);
     }
     if (Tx->Codec == A2DP_CODEC_SBC) {
-        uint8_t *dst = Tx->Pkt + RTP_HDR_LEN + MPL_LEN + Tx->SbcFrames * Tx->SbcFrameLen;
+        uint8_t *dst;
+        if (!Tx->SbcFrames && Tx->SbcBitpoolNext != Tx->SbcBitpool) {
+            SbcUseBitpool(Tx, Tx->SbcBitpoolNext);
+        }
+        dst = Tx->Pkt + RTP_HDR_LEN + MPL_LEN + Tx->SbcFrames * Tx->SbcFrameLen;
         if (Tx->Sbc->encode_signed_16(&Tx->SbcCtx, Pcm, dst) != ERROR_CODE_SUCCESS) {
             LOG("SBC encode failed");
             return false;
@@ -785,25 +858,43 @@ LeadNow(void)
     return P.LeadMs + (P.Rate ? P.Extra * 1000 / P.Rate : 0);
 }
 
-// Adaptive LDAC: one look at the backlog per ABR_INTERVAL_MS (abr.c decides).
+static const char *
+LevelName(int Level, char *Buf, size_t Len)
+{
+    snprintf(Buf, Len, "%dk", S.Abr.T.Kbps[Level]);
+    return Buf;
+}
+
+// Adaptive: one look at the backlog per ABR_INTERVAL_MS (abr.c decides).
 static void
 AbrStep(uint64_t Now)
 {
     uint32_t pkt = P.Tx.PktSamples ? P.Tx.PktSamples : 256;
     uint32_t lagMs = (uint32_t)((uint64_t)P.AbrLag * 1000 / P.Rate);
-    int before = S.LdacEqmid;
+    int before = S.Abr.Level;
+    char from[16], to[16];
 
     if (Now < P.Tx.AbrNext) {
         return;
     }
     P.Tx.AbrNext = Now + TICKS_PER_MS * ABR_INTERVAL_MS;
     P.AbrLag = 0;
-    if (AbrUpdate(&S.Abr, Now / TICKS_PER_MS, lagMs, ABR_SLACK_MS + pkt * 1000 / P.Rate, LeadNow())) {
+    if (S.AvCodec != A2DP_CODEC_VENDOR) {
+        pkt = min(pkt, P.Rate / 50);        // AAC and SBC gather theirs in the encoder, not the FIFO
+    }
+    if (!AbrUpdate(&S.Abr, Now / TICKS_PER_MS, lagMs, ABR_SLACK_MS + pkt * 1000 / P.Rate, LeadNow())) {
+        return;
+    }
+    if (S.AvCodec == A2DP_CODEC_AAC) {
+        AacSetKbps(P.Tx.Aac, (uint32_t)S.Abr.T.Kbps[S.Abr.Level]);
+    } else if (S.AvCodec == A2DP_CODEC_SBC) {
+        P.Tx.SbcBitpoolNext = S.SbcPools[S.Abr.Level];
+    } else {
         S.LdacEqmid = AbrApply(&P.Tx, S.Abr.Level);
         S.Abr.Level = LevelFromEqmid(S.LdacEqmid);
-        LOG("LDAC ABR: %s -> %s (%s; send backlog %lu ms, RSSI %d)", EqmidName(before), EqmidName(S.LdacEqmid),
-            S.Abr.Why, lagMs, g_LastRssi);
     }
+    LOG("%s ABR: %s -> %s (%s; send backlog %lu ms, RSSI %d)", CodecName(), LevelName(before, from, sizeof(from)),
+        LevelName(S.Abr.Level, to, sizeof(to)), S.Abr.Why, lagMs, g_LastRssi);
 }
 
 // main.c: the controller answered a Read RSSI.
@@ -867,7 +958,7 @@ PumpBegin(void)
     StretchReset(&P.Stretch, P.Rate);
     P.SpliceNext = P.StrongAt = 0;
     P.SpliceTries = 0;
-    P.Growing = false;
+    P.Growing = P.Extra != 0;
     P.Jumps = 0;
     P.MaxStep = 0;
     P.FifoMin = MAXDWORD;
@@ -964,8 +1055,8 @@ PumpMeasure(uint32_t Level)
         uint32_t ms = (uint32_t)((uint64_t)Level * 1000 / P.Rate);
         P.Measured = true;
         // A stall ABR is already answering by lowering the bitrate doesn't
-        // raise the next lead: only backlog at 990k (or without ABR) counts.
-        if (!P.Tx.Abr || S.LdacEqmid == LDACBT_EQMID_HQ) {
+        // raise the next lead: only backlog at the top bitrate (or without ABR) counts.
+        if (!P.Tx.Abr || S.Abr.Level == 0) {
             P.LagMax = max(P.LagMax, Level);
         }
         P.AbrLag  = max(P.AbrLag, Level);
@@ -1161,7 +1252,7 @@ NextPcm(int16_t *Pcm, uint32_t Level)
             while (StretchPending(&P.Stretch) < P.Rate / 80 && Feed(LDACBT_ENC_LSU)) { }
             n = StretchShrink(&P.Stretch, ++P.SpliceTries >= WEAK_FORCE_TRIES);
             if (n) {
-                if (P.Growing || P.Extra >= target) {
+                if (P.Growing) {
                     LOG("signal is back (RSSI %d): shrinking the headset's buffer from %lu ms", g_LastRssi, LeadNow());
                 }
                 P.Growing = false;
@@ -1765,6 +1856,7 @@ A2dpHandler(uint8_t PacketType, uint16_t Channel, uint8_t *Packet, uint16_t Size
         S.SbcBlocks = a2dp_subevent_signaling_media_codec_sbc_configuration_get_block_length(Packet);
         S.SbcSubbands = a2dp_subevent_signaling_media_codec_sbc_configuration_get_subbands(Packet);
         S.SbcBitpool = a2dp_subevent_signaling_media_codec_sbc_configuration_get_max_bitpool_value(Packet);
+        S.SbcMinBitpool = a2dp_subevent_signaling_media_codec_sbc_configuration_get_min_bitpool_value(Packet);
         if (!S.SbcMaxBitpool) {
             S.SbcMaxBitpool = S.SbcBitpool;     // it configured us without a discovery
         }
