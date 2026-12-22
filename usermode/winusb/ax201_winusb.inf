@@ -1,4 +1,4 @@
-; Binds the Intel AX201 Bluetooth controller (USB 8087:0026) to Microsoft's inbox WinUSB
+; Binds Intel's Bluetooth controllers (tested: the AX201) to Microsoft's inbox WinUSB
 ; driver, so a user-mode stack (BTstack) can drive it. No driver binary of our own: only
 ; winusb.sys (Microsoft-signed), so it loads with Secure Boot on. Undo with revert.ps1.
 [Version]
@@ -7,7 +7,7 @@ Class       = USBDevice
 ClassGUID   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
 Provider    = %ProviderName%
 CatalogFile = ax201_winusb.cat
-DriverVer   = 11/29/2026,1.0.0.0
+DriverVer   = 12/22/2026,1.1.0.0
 PnpLockdown = 1
 
 [Manufacturer]
@@ -16,6 +16,15 @@ PnpLockdown = 1
 [Standard.NTamd64]
 %DeviceName% = USB_Install, USB\VID_8087&PID_0026&REV_0002
 %DeviceName% = USB_Install, USB\VID_8087&PID_0026
+%Device0029% = USB_Install, USB\VID_8087&PID_0029
+%Device0025% = USB_Install, USB\VID_8087&PID_0025
+%Device0AAA% = USB_Install, USB\VID_8087&PID_0AAA
+%Device0032% = USB_Install, USB\VID_8087&PID_0032
+%Device0033% = USB_Install, USB\VID_8087&PID_0033
+%Device0036% = USB_Install, USB\VID_8087&PID_0036
+%Device0A2B% = USB_Install, USB\VID_8087&PID_0A2B
+%Device0AA7% = USB_Install, USB\VID_8087&PID_0AA7
+%Device0A2A% = USB_Install, USB\VID_8087&PID_0A2A
 
 [USB_Install]
 Include = winusb.inf
@@ -34,3 +43,12 @@ HKR,,DeviceInterfaceGUIDs,0x10000,"{6E1E1D4B-0D93-4C5B-9D3A-6B2E5B0F3A11}"
 [Strings]
 ProviderName = "Local BTstack test"
 DeviceName   = "Intel AX201 Bluetooth (WinUSB for BTstack)"
+Device0029   = "Intel AX200 Bluetooth (WinUSB for BTstack)"
+Device0025   = "Intel 9260 Bluetooth (WinUSB for BTstack)"
+Device0AAA   = "Intel 9560 Bluetooth (WinUSB for BTstack)"
+Device0032   = "Intel AX210 Bluetooth (WinUSB for BTstack)"
+Device0033   = "Intel AX211 Bluetooth (WinUSB for BTstack)"
+Device0036   = "Intel BE200 Bluetooth (WinUSB for BTstack)"
+Device0A2B   = "Intel 8260/8265 Bluetooth (WinUSB for BTstack)"
+Device0AA7   = "Intel 3168 Bluetooth (WinUSB for BTstack)"
+Device0A2A   = "Intel 7265 Bluetooth (WinUSB for BTstack)"

@@ -27,7 +27,7 @@
 #include "classic/btstack_sbc.h"
 #include "classic/btstack_sbc_bluedroid.h"
 #include "ldacBT.h"
-#include "ldacBT_abr.h"
+#include "abr.h"
 #include "ldacsrc.h"
 
 #define A2DP_CODEC_SBC     0x00
@@ -51,19 +51,21 @@
 #define SBC_FRAME_SAMPLES 128   // 16 blocks x 8 subbands
 #define MAX_MTU         1024
 
-// LDAC ABR (Sony's adaptive bitrate, as on Android): every ABR_INTERVAL_MS we
-// hand it the send backlog in media packets: the PCM waiting in the FIFO
-// beyond what one capture period and normal send jitter leave there.
-// Beyond the slack, the packet being gathered doesn't count either: a packet's
-// worth of PCM always waits for it (5 ms at 990k, 16 ms at 330k).
+// Adaptive LDAC bitrate (abr.c): every ABR_INTERVAL_MS it gets the send
+// backlog, i.e. the most PCM waiting in the FIFO since the last time, and what
+// always waits there: a capture period (ABR_SLACK_MS) and the packet being
+// gathered (5 ms at 990k, 16 ms at 330k). It also gets the signal strength.
 #define ABR_INTERVAL_MS 20
 #define ABR_SLACK_MS    10
-#define ABR_HOLD_MS     600     // after a step down, let the old backlog drain (see AbrStep)
+#define ABR_RSSI_MS     200     // signal strength is read this often while it's on (Housekeep)
 // Auto lead: measure the FIFO backlog after the start has settled; the next
 // start's lead is LEAD_AUTO_FACTOR x the worst backlog + LEAD_AUTO_MARGIN_MS.
 #define LEAD_SETTLE_MS       500
 #define LEAD_AUTO_FACTOR     2
 #define LEAD_AUTO_MARGIN_MS  30
+// AAC sends one 21 ms frame per packet, so its packets come 20-32 ms apart, 44 ms
+// when the capture is a period late: too close to a 60 ms lead for a radio hiccup too.
+#define LEAD_AAC_MIN_MS      100
 #define LEAD_AUTO_STEP_MS    10    // lowered at most this much per 30 s of clean playback
 
 #define HOUSEKEEP_MS         100
@@ -149,6 +151,8 @@ static struct {
     // Tuning (the driver's AutoLeadMs / LdacEqmid).
     uint32_t    AutoLeadMs;
     int         LdacEqmid;
+    ABR         Abr;                    // Adaptive: outlives streams, so a new one knows the signal
+    uint64_t    RssiNext;               // ticks: read the signal strength for it then
 
     btstack_timer_source_t Housekeep;
     btstack_data_source_t  WakeDs;
@@ -178,10 +182,8 @@ typedef struct {
     uint32_t    Packets, Bytes;
     uint32_t    RPackets, RBytes, MaxGapUs;   // since last report
     uint64_t    LastReport, LastSend;
-    HANDLE_LDAC_ABR Abr;
+    bool        Abr;                    // the bitrate adapts (S.Abr has the state)
     uint64_t    AbrNext;
-    uint64_t    AbrHoldUntil;           // after a step down: no further one until then (see AbrStep) ...
-    uint32_t    AbrHoldMin;             // ... unless the backlog grows a packet past its low since the step
     uint32_t    PktSamples;
     // AAC: PCM gathered into 1024-sample frames, the LATM element being sent
     // (in fragments when it's bigger than a packet).
@@ -279,10 +281,7 @@ static void ScheduleReconnect(uint32_t DelayMs);
 static void
 TxClose(TX *Tx)
 {
-    if (Tx->Abr) {
-        ldac_ABR_free_handle(Tx->Abr);
-        Tx->Abr = NULL;
-    }
+    Tx->Abr = false;
     if (Tx->Ldac) {
         ldacBT_close_handle(Tx->Ldac);
         ldacBT_free_handle(Tx->Ldac);
@@ -324,11 +323,44 @@ LdacQualityNow(void)
     return g_Set.LowLatency && (q == LDAC_QUALITY_AUTO || q == LDACBT_EQMID_HQ) ? LDACBT_EQMID_SQ : q;
 }
 
+// abr.c's levels as libldac's EQMIDs.
+static const int g_LevelEqmid[ABR_LEVELS] = {
+    LDACBT_EQMID_HQ, LDACBT_EQMID_SQ, LDAC_EQMID_492K, LDAC_EQMID_396K, LDACBT_EQMID_MQ
+};
+
+static int
+LevelFromEqmid(int Eqmid)
+{
+    int i;
+    for (i = 0; i < ABR_LEVELS; i++) {
+        if (g_LevelEqmid[i] == Eqmid) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+// Take the encoder to that level, mid-stream (libldac goes one step at a time).
+// Returns the EQMID it's at.
+static int
+AbrApply(TX *Tx, int Level)
+{
+    int i, at = LevelFromEqmid(ldacBT_get_eqmid(Tx->Ldac));
+    for (i = 0; i < ABR_LEVELS && at != Level; i++) {
+        if (ldacBT_alter_eqmid_priority(Tx->Ldac, at < Level ? LDACBT_EQMID_INC_CONNECTION :
+                                                               LDACBT_EQMID_INC_QUALITY) != 0) {
+            break;
+        }
+        at = LevelFromEqmid(ldacBT_get_eqmid(Tx->Ldac));
+    }
+    return g_LevelEqmid[at];
+}
+
 static bool
 TxInit(TX *Tx, uint32_t Rate)
 {
     bool autoQ = LdacQualityNow() == LDAC_QUALITY_AUTO;
-    int eqmid = autoQ ? S.LdacEqmid : (int)LdacQualityNow();
+    int eqmid = autoQ ? S.LdacEqmid : (int)LdacQualityNow(), level = 0;
 
     memset(Tx, 0, offsetof(TX, Pkt));
     Tx->Codec = S.AvCodec;
@@ -386,8 +418,13 @@ TxInit(TX *Tx, uint32_t Rate)
         LOG("ldacBT_get_handle failed");
         return false;
     }
+    if (autoQ) {
+        // Out of range already: don't start with a bitrate that can't get through.
+        level = max(LevelFromEqmid(eqmid), AbrCeiling(&S.Abr, NowTicks() / TICKS_PER_MS));
+        eqmid = g_LevelEqmid[level];
+    }
     if (eqmid == LDAC_EQMID_492K || eqmid == LDAC_EQMID_396K) {
-        eqmid = LDACBT_EQMID_MQ;     // init takes only HQ/SQ/MQ: resume below, ABR climbs back
+        eqmid = LDACBT_EQMID_MQ;     // init takes only HQ/SQ/MQ: AbrApply below goes on from there
     } else if (eqmid < LDACBT_EQMID_HQ || eqmid > LDACBT_EQMID_MQ) {
         eqmid = LDACBT_EQMID_HQ;
     }
@@ -398,15 +435,9 @@ TxInit(TX *Tx, uint32_t Rate)
         return false;
     }
     if (autoQ) {
-        // ABR failing to set up isn't fatal: we just keep a fixed bitrate.
-        Tx->Abr = ldac_ABR_get_handle();
-        if (!Tx->Abr || ldac_ABR_Init(Tx->Abr, ABR_INTERVAL_MS) != 0) {
-            LOG("LDAC ABR init failed: fixed bitrate %s", EqmidName(eqmid));
-            if (Tx->Abr) {
-                ldac_ABR_free_handle(Tx->Abr);
-                Tx->Abr = NULL;
-            }
-        }
+        Tx->Abr = true;
+        eqmid = AbrApply(Tx, level);
+        AbrReset(&S.Abr, LevelFromEqmid(eqmid));
         Tx->AbrNext = Tx->LastReport + TICKS_PER_MS * ABR_INTERVAL_MS;
     }
     S.LdacEqmid = eqmid;
@@ -733,51 +764,32 @@ LeadAdapt(void)
     }
 }
 
-// LDAC ABR: one ldac_ABR_Proc per ABR_INTERVAL_MS (at most one per pass, so a
-// long stall counts once, not as a burst of bad samples).
-//
-// Hold after a step down: the backlog built up at the old bitrate takes a few
-// hundred ms to drain, and libldac, asked every 20 ms, would keep stepping
-// down meanwhile (990k to 330k in 45 ms where the link carried 630 kbps, then
-// 25 s back up per step). While the backlog shrinks, the new bitrate is
-// keeping up; only one growing again by more than a packet means it isn't.
+// Adaptive LDAC: one look at the backlog per ABR_INTERVAL_MS (abr.c decides).
 static void
 AbrStep(uint64_t Now)
 {
-    static const int rank[] = { 0, 1, 4, 2, 3 };    // by bitrate: 990k, 660k, 330k, 492k, 396k
-    uint32_t slack = P.Rate * ABR_SLACK_MS / 1000;
     uint32_t pkt = P.Tx.PktSamples ? P.Tx.PktSamples : 256;
-    uint32_t lag = P.AbrLag;
-    uint32_t depth = lag > slack + pkt ? (lag - slack - pkt) / pkt : 0;
-    int before = S.LdacEqmid, eqmid;
+    uint32_t lagMs = (uint32_t)((uint64_t)P.AbrLag * 1000 / P.Rate);
+    int before = S.LdacEqmid;
 
     if (Now < P.Tx.AbrNext) {
         return;
     }
     P.Tx.AbrNext = Now + TICKS_PER_MS * ABR_INTERVAL_MS;
-    depth = min(depth, 255);
-    if (P.Tx.AbrHoldUntil) {
-        P.Tx.AbrHoldMin = min(P.Tx.AbrHoldMin, lag);
-        if (Now >= P.Tx.AbrHoldUntil || lag > P.Tx.AbrHoldMin + pkt) {
-            P.Tx.AbrHoldUntil = 0;
-        } else {
-            // The draining backlog is the old bitrate's: libldac doesn't see
-            // it, or its 500 ms average would step down again after the hold.
-            P.AbrLag = 0;
-            return;
-        }
-    }
-    eqmid = ldac_ABR_Proc(P.Tx.Ldac, P.Tx.Abr, depth, 1);
-    if (eqmid >= LDACBT_EQMID_HQ && eqmid <= LDAC_EQMID_LAST && eqmid != before) {
-        LOG("LDAC ABR: %s -> %s (send backlog %lu ms, %lu packets)", EqmidName(before), EqmidName(eqmid),
-            lag * 1000 / (P.Rate ? P.Rate : 1), depth);
-        if (before >= LDACBT_EQMID_HQ && before <= LDAC_EQMID_LAST && rank[eqmid] > rank[before]) {
-            P.Tx.AbrHoldUntil = Now + TICKS_PER_MS * ABR_HOLD_MS;
-            P.Tx.AbrHoldMin = lag;
-        }
-        S.LdacEqmid = eqmid;
-    }
     P.AbrLag = 0;
+    if (AbrUpdate(&S.Abr, Now / TICKS_PER_MS, lagMs, ABR_SLACK_MS + pkt * 1000 / P.Rate, P.LeadMs)) {
+        S.LdacEqmid = AbrApply(&P.Tx, S.Abr.Level);
+        S.Abr.Level = LevelFromEqmid(S.LdacEqmid);
+        LOG("LDAC ABR: %s -> %s (%s; send backlog %lu ms, RSSI %d)", EqmidName(before), EqmidName(S.LdacEqmid),
+            S.Abr.Why, lagMs, g_LastRssi);
+    }
+}
+
+// main.c: the controller answered a Read RSSI.
+void
+SourceOnRssi(int Rssi)
+{
+    AbrRssi(&S.Abr, NowTicks() / TICKS_PER_MS, Rssi);
 }
 
 // The stream is started and a capture run is on: set up the encoder, keep
@@ -842,7 +854,8 @@ static void
 PumpStart(uint32_t Generation, uint32_t Rate)
 {
     LeadAdapt();
-    P.LeadMs = g_Set.LeadMs ? g_Set.LeadMs : g_Set.LowLatency ? LOW_LATENCY_LEAD_MS : S.AutoLeadMs;
+    P.LeadMs = g_Set.LeadMs ? g_Set.LeadMs : g_Set.LowLatency ? LOW_LATENCY_LEAD_MS :
+               S.AvCodec == A2DP_CODEC_AAC ? max(S.AutoLeadMs, LEAD_AAC_MIN_MS) : S.AutoLeadMs;
     P.LagMax = P.AbrLag = P.RLagMax = 0;
     P.LagWarned = false;
     P.Active = true;
@@ -1236,6 +1249,7 @@ HandleLinkLost(void)
         S.Refused = 0;
     }
     S.LostAt = NowTicks();
+    AbrLinkLost(&S.Abr);
     if (!relink && g_Set.DefaultSwitch && !S.UserOff) {
         // A quick reconnect shouldn't bounce the apps to the speakers and back.
         S.RestoreDefaultAt = S.LostAt + TICKS_PER_SEC * DEFAULT_RESTORE_S;
@@ -1319,6 +1333,13 @@ Housekeep(btstack_timer_source_t *T)
     // it while streaming).
     if (!P.Bt && S.SigConnected && g_AclHandle != 0xFFFF && (now / TICKS_PER_MS / HOUSEKEEP_MS) % 20 == 0) {
         gap_read_rssi(g_AclHandle);
+    }
+    // Adaptive needs it sooner. From here, never from OnCanSend: a command sent
+    // between BTstack's go-ahead and our packet can cost the packet its slot
+    // (send status 0x57, and the stream had to reconnect).
+    if (P.Bt && P.Tx.Abr && g_AclHandle != 0xFFFF && now >= S.RssiNext) {
+        S.RssiNext = now + TICKS_PER_MS * (ABR_RSSI_MS - HOUSEKEEP_MS / 2);
+        gap_read_rssi(g_AclHandle);         // SourceOnRssi gets the answer
     }
     // Catch anything a missed wake would leave hanging.
     SenderPass();
@@ -1907,7 +1928,7 @@ SourcePublish(void)
     }
     st->State = state;
     snprintf(st->Codec, sizeof(st->Codec), "%s", S.SigConnected && S.Av != AvIdle ? CodecName() : "");
-    st->Abr = P.Bt && P.Tx.Abr != NULL;
+    st->Abr = P.Bt && P.Tx.Abr;
     st->Rate = S.AvRate;
     if (S.AvCodec == A2DP_CODEC_VENDOR) {
         snprintf(st->Bitrate, sizeof(st->Bitrate), "%s", EqmidName(S.LdacEqmid));
@@ -1959,6 +1980,7 @@ SourceSetEnabled(bool On)
         LOG("turned on in the tray: connecting");
         gap_connectable_control(1);
         S.LostAt = NowTicks();
+    AbrLinkLost(&S.Abr);
         ScheduleReconnect(0);
     } else {
         LOG("turned off in the tray: disconnecting the headset");
@@ -2091,6 +2113,7 @@ SourceSetHeadset(const char *Addr)
     S.AacMaxBitrate = 0;        // the new headset's limits come with its discovery
     S.SbcMaxBitpool = 0;
     S.LostAt = NowTicks();
+    AbrLinkLost(&S.Abr);
     HfpDisconnect();
     FastPairDisconnect();
     if (S.UserOff) {
@@ -2132,6 +2155,7 @@ SourceStartConnecting(void)
 {
     S.Started = true;
     S.LostAt = NowTicks();
+    AbrLinkLost(&S.Abr);
     ConnectNow();
     SourcePublish();
 }
@@ -2147,6 +2171,7 @@ SourceInit(PCM_FIFO *Fifo, void *WakeEvent)
     S.Fifo = Fifo;
     S.AutoLeadMs = LEAD_AUTO_START_MS;
     S.LdacEqmid = LDACBT_EQMID_HQ;
+    AbrInit(&S.Abr);
     if (!g_Set.RemoteAddr[0]) {
         S.NoHeadset = true;
         LOG("no headset chosen yet: pick one in the tray (Headset, then search), or use --addr");

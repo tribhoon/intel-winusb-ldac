@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Hands the Intel AX201 Bluetooth adapter to LdacSource (WinUSB) or back to Windows, with the
+  Hands the Intel Bluetooth adapter to LdacSource (WinUSB) or back to Windows, with the
   headset's link key copied along so neither side needs to pair again.
 
 .DESCRIPTION

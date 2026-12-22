@@ -18,7 +18,6 @@
 #include "hci_transport.h"
 #include "hci_transport_usb.h"
 #include "ldacBT.h"
-#include "ldacBT_abr.h"
 #include "ldacsrc.h"
 #include "version.h"
 
@@ -31,6 +30,7 @@
 SETTINGS g_Set;
 uint16_t g_AclHandle = 0xFFFF;
 int      g_LastRssi = 127;
+static ADAPTER g_Adapter;
 
 static const hci_transport_t *g_Transport;
 static btstack_packet_callback_registration_t g_HciReg;
@@ -75,7 +75,7 @@ SetError(const char *Msg)
 }
 
 // --test: the audio path without Bluetooth. Encodes everything captured with
-// LDAC 990k (MTU 679, as a 2-DH5 link would) and runs ABR on the FIFO level,
+// LDAC 990k (MTU 679, as a 2-DH5 link would) and times the encoder,
 // so capture timing and encoder cost can be checked before the adapter swap.
 // --test with --codec aac: the same for the AAC encoder, reporting frame
 // sizes (a frame bigger than a packet has to be split over two).
@@ -163,17 +163,15 @@ RunTest(uint32_t Seconds)
         return RunTestAac(Seconds);
     }
     HANDLE_LDAC_BT ldac = ldacBT_get_handle();
-    HANDLE_LDAC_ABR abr = ldac_ABR_get_handle();
     int16_t pcm[LDACBT_ENC_LSU * 2];
     uint8_t out[1024];
-    uint64_t end = NowTicks() + TICKS_PER_SEC * Seconds, nextReport = NowTicks() + TICKS_PER_SEC, abrNext = 0;
+    uint64_t end = NowTicks() + TICKS_PER_SEC * Seconds, nextReport = NowTicks() + TICKS_PER_SEC;
     uint64_t encTicks = 0, encMax = 0;
     uint32_t frames = 0, packets = 0, bytes = 0, levelMax = 0, gen = 0, rate = 0;
     bool active = false, wasActive = false;
 
-    if (!ldac || !abr || ldacBT_init_handle_encode(ldac, 679, LDACBT_EQMID_HQ, LDACBT_CHANNEL_MODE_STEREO,
-                                                   LDACBT_SMPL_FMT_S16, (int)CaptureRate()) != 0 ||
-        ldac_ABR_Init(abr, 20) != 0) {
+    if (!ldac || ldacBT_init_handle_encode(ldac, 679, LDACBT_EQMID_HQ, LDACBT_CHANNEL_MODE_STEREO,
+                                                   LDACBT_SMPL_FMT_S16, (int)CaptureRate()) != 0) {
         LOG("test: LDAC init failed (error %d)", ldac ? ldacBT_get_error_code(ldac) : -1);
         return 1;
     }
@@ -205,13 +203,6 @@ RunTest(uint32_t Seconds)
                 bytes += (uint32_t)size + 13;
             }
         }
-        if (NowTicks() >= abrNext) {
-            int eq = ldac_ABR_Proc(ldac, abr, 0, 1);
-            abrNext = NowTicks() + 20 * TICKS_PER_MS;
-            if (eq != LDACBT_EQMID_HQ) {
-                LOG("test: ABR moved to EQMID %d with an empty queue", eq);
-            }
-        }
         if (NowTicks() >= nextReport) {
             LOG("test: %lu frames/s in, %lu pkt/s, %lu kbps, encode avg %.1f us / max %.1f us per 128 frames, "
                 "FIFO max %lu frames, %lu dropped", frames, packets, bytes * 8 / 1000,
@@ -222,7 +213,6 @@ RunTest(uint32_t Seconds)
             nextReport = NowTicks() + TICKS_PER_SEC;
         }
     }
-    ldac_ABR_free_handle(abr);
     ldacBT_close_handle(ldac);
     ldacBT_free_handle(ldac);
     LOG("test: done");
@@ -539,7 +529,7 @@ BringupTimeout(btstack_timer_source_t *T)
     UNUSED(T);
     if (!g_Working) {
         LogHeldBack();
-        LOG("the Bluetooth controller didn't come up in %u s. Is the AX201 bound to WinUSB "
+        LOG("the Bluetooth controller didn't come up in %u s. Is the adapter bound to WinUSB "
             "(usermode\\winusb\\install.ps1, elevated, or the tray's Use LdacSource)?", BRINGUP_TIMEOUT_MS / 1000);
 
         SetError("The Bluetooth adapter didn't come up. Is it handed to LdacSource (WinUSB)?");
@@ -662,7 +652,11 @@ HciHandler(uint8_t PacketType, uint16_t Channel, uint8_t *Packet, uint16_t Size)
     }
 
     case GAP_EVENT_RSSI_MEASUREMENT:
-        g_LastRssi = (int8_t)gap_event_rssi_measurement_get_rssi(Packet);
+        // -128: the AX201 had no reading. Keep the last one.
+        if ((int8_t)gap_event_rssi_measurement_get_rssi(Packet) != -128) {
+            g_LastRssi = (int8_t)gap_event_rssi_measurement_get_rssi(Packet);
+            SourceOnRssi(g_LastRssi);
+        }
         break;
 
     // Controller events that point at link or firmware trouble (diagnosing
@@ -733,7 +727,7 @@ FirmwareDone(int Result)
         ExitLoop();
         return;
     }
-    LOG("controller firmware ready");
+    LOG("controller ready to start");
     hci_init(g_Transport, NULL);
 
     g_HciReg.callback = &HciHandler;
@@ -782,6 +776,16 @@ FirmwareDone(int Result)
     FastPairInit();
 
     hci_power_control(HCI_POWER_ON);
+}
+
+// Not Intel's: go straight on, from the run loop.
+static btstack_timer_source_t g_NoFirmwareTimer;
+
+static void
+NoFirmware(btstack_timer_source_t *T)
+{
+    UNUSED(T);
+    FirmwareDone(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,9 +1055,17 @@ EngineMain(void)
     }
 
 
-    LOG("opening the USB Bluetooth controller (WinUSB)");
+    AdapterFind(&g_Adapter);
+    LOG("opening the Bluetooth adapter on WinUSB: %s", g_Adapter.Owner == ADAPTER_WINUSB ? g_Adapter.Name : "none found");
     g_Transport = hci_transport_usb_instance();
-    IntelFirmwareLoad(g_Transport, g_ExeDir, &FirmwareDone);
+    if (g_Adapter.Owner == ADAPTER_WINUSB && g_Adapter.Vid != USB_VID_INTEL) {
+        LOG("not an Intel adapter: no firmware to load, so it has to work with the one it has");
+        btstack_run_loop_set_timer_handler(&g_NoFirmwareTimer, NoFirmware);
+        btstack_run_loop_set_timer(&g_NoFirmwareTimer, 0);
+        btstack_run_loop_add_timer(&g_NoFirmwareTimer);
+    } else {
+        IntelFirmwareLoad(g_Transport, g_ExeDir, &FirmwareDone);
+    }
 
     InterlockedExchange(&g_EngineRunning, 1);
     btstack_run_loop_execute();

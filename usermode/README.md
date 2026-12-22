@@ -1,8 +1,8 @@
 # LdacSource: user-mode LDAC A2DP source (Secure Boot safe)
 
 LdacSource is a console app that streams whatever Windows plays to a Bluetooth headset over LDAC
-990k, falling back to AAC, then SBC. It runs BTstack in user mode on the built-in Intel AX201 (USB
-8087:0026) bound to Microsoft's WinUSB driver, so none of our own kernel code loads and Secure
+990k, falling back to AAC, then SBC. It runs BTstack in user mode on the PC's Bluetooth adapter (built
+and tested on an Intel AX201; others: [the main README](../README.md#bluetooth-adapters)) bound to Microsoft's WinUSB driver, so none of our own kernel code loads and Secure
 Boot can stay on. While it runs, Windows has no Bluetooth of its own.
 
 What it does (tuned on a realme TechLife Studio H1):
@@ -10,12 +10,11 @@ What it does (tuned on a realme TechLife Studio H1):
 - LDAC at the capture rate (44.1 or 48 kHz, or 88.2/96 kHz: see LDAC at 96 kHz), stereo, with the
   RTP + LDAC media header.
 - SBC fallback: joint stereo, 16 blocks, 8 subbands, loudness, bitpool up to 53.
-- LDAC ABR, fed the send backlog every 20 ms (packets waiting beyond the one being gathered);
-  after a step down it waits for the old backlog to drain unless that keeps growing. See Wi-Fi
-  on 2.4 GHz.
+- Adaptive LDAC bitrate from the send backlog (every 20 ms) and the signal strength (every
+  200 ms). See Adaptive bitrate.
 - AAC-LC from Windows' own Media Foundation encoder (see AAC below).
 - Auto lead-in: 2 x the worst backlog + 30 ms, kept between 60 and 120 ms. Only backlog at
-  990k counts.
+  990k counts. AAC starts at 100 ms.
 - Keep-warm for 10 s after audio stops, then SUSPEND.
 - Reconnect, and resume if audio is still playing: every 5 s for 2 minutes, then every 30 s.
 - AVRCP absolute volume, plus the headset's play/pause/next/previous buttons as media keys.
@@ -28,6 +27,7 @@ What it does (tuned on a realme TechLife Studio H1):
 cmd /c usermode\build.bat          # app (reuses out\btstack.lib)
 cmd /c usermode\build.bat full     # BTstack too
 cmd /c usermode\build.bat prof     # with the sampling profiler (below)
+cmd /c usermode\build.bat test     # simulations: adaptive bitrate, Intel firmware loading
 ```
 
 What the build needs, found through environment variables (all optional):
@@ -151,7 +151,7 @@ area (Windows 11 may tuck it under ^; drag it onto the taskbar) and a flyout abo
 
 ## Adapter switching
 
-Everything is in this repo: `usermode\winusb\ax201_winusb.inf` binds the AX201 (USB 8087:0026)
+Everything is in this repo: `usermode\winusb\ax201_winusb.inf` binds Intel's adapters
 to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boot stays on.
 
 - `winusb\install.ps1` (elevated) saves which INF Windows had on the adapter
@@ -172,7 +172,7 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.3.0). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.0). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -181,7 +181,7 @@ when the build toolchain is there, the shipped catalog and `Set-AuthenticodeSign
 it reads from `BTSTACK`, libldac's Apache-2.0 and NOTICE, Intel's firmware licence), and
 `THIRD-PARTY.txt` says what each covers.
 
-On another PC (it needs an Intel AX201, USB 8087:0026): unzip anywhere, run
+On another PC (adapters: see the main README): unzip anywhere, run
 `scripts\logon-task.ps1` elevated (Start with Windows; or the tray's ⋯ menu later), then start
 `out\LdacSourceTray.exe`: "Use LdacSource" hands it the adapter.
 
@@ -341,6 +341,32 @@ Should a stall still happen:
 
 `--pklg` plus `--btlog` capture the details.
 
+## Adaptive bitrate
+
+`abr.c` picks 990, 660, 492, 396 or 330 kbps (`--quality auto`, the default). It replaces Sony's
+own controller, which only sees the send queue and stepped down after the headset had run dry
+when walking away, yet dropped to 660k for some 350 blips of 30-40 ms that nobody could hear.
+
+- **Going away**: the ceiling follows the signal: 660k from -10, 492k from -14, 330k from -17 (dB
+  below the controller's ideal range, median of three readings, 200 ms apart). A controller that
+  reports plain dBm is recognised and its signal is left out.
+- **Backlog**: a blip up to half the lead-in (at most 45 ms) is let through if the signal is
+  good. Beyond that, or 200 ms of it, it goes straight to what the link was carrying. With a weak
+  signal it doesn't wait.
+- **Coming back**: 0.8 s after the signal returns, straight to what it allows. If distance wasn't
+  the cause, one step every 1.5 s. A bitrate that fails again is retried after 3, 6, 12 ... 30 s.
+
+`build.bat test` runs it and Sony's against a simulated link (`-v` shows each step):
+
+| Simulated | Sony's | This one |
+|---|---|---|
+| Walking away and back | 25 ms of silence, 990k 18 s after full signal | no silence, 990k before full signal |
+| Signal suddenly gone, back 10 s later | 130 ms of silence, never back in 20 s | no silence, 990k 0.2 s after |
+| 30 ms blip every 5 s | stays at 660k | stays at 990k |
+
+At the far end there's a floor: around -25 the link doesn't always carry even AAC's 128 kbps, so
+no bitrate prevents dropouts there. AAC and SBC run at a fixed bitrate.
+
 ## Wi-Fi on 2.4 GHz
 
 The AX201 has one radio and antenna for Bluetooth and Wi-Fi. On 2.4 GHz they take turns
@@ -356,12 +382,9 @@ both lose. Measured 2026-12-01 with the H1, downloading with iperf3 (`-R`, 60 s)
 
 On 5 GHz Wi-Fi doesn't need the shared time, so both run at full speed. On 2.4 GHz, Adaptive
 (`--quality auto`, the default) steps down to what gets through (660k is about 125 packets/s,
-492k about 94), which also leaves Wi-Fi more air time. Sony's ABR, asked every 20 ms, used to
-step on down while the backlog from the old bitrate drained (990k to 330k in 45 ms on a link
-carrying 630 kbps, then about 25 s per step back up). Now, after a step down, it waits up to
-600 ms for that backlog to drain unless the backlog keeps growing, so it settles where the link
-is (492k on that link). The trade-off: a stall where nothing gets out still grows the backlog
-and takes it down to 330k, and climbing back takes about 35 s. A fixed bitrate stays put: the log then
+492k about 94), which also leaves Wi-Fi more air time. (The table was measured with Sony's
+controller. The current one, on a link held to about 630 kbps with `--inflight 1`, settled at 492k,
+and retrying 660k never cost more than 51 ms of backlog.) A fixed bitrate stays put: the log then
 says `LDAC is fixed at 990k ..., so it can't step down` once per stream, and the flyout shows
 the dropouts.
 
@@ -372,7 +395,7 @@ the dropouts.
 - Codec discovery.
 - `LDAC streaming started: 48000 Hz, 990k (ABR)` and `lead-in N ms (auto)`.
 - Once a second: packets/s, kbps on air, max packet gap, encoder kbps, FIFO and backlog.
-- `LDAC ABR: 990k -> 660k (send backlog ...)` and `auto lead: A -> B ms`.
+- `LDAC ABR: 990k -> 660k (<why>; send backlog ..., RSSI ...)` and `auto lead: A -> B ms`.
 - `send backlog over 300 ms (radio stall): dropped N ms ...` when the radio fell behind, and
   `LDAC is fixed at 990k ..., so it can't step down` when that keeps happening at a fixed bitrate.
 - Capture state, clock drift every 60 s, and BTstack errors.

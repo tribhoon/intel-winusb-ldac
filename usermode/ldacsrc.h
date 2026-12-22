@@ -1,5 +1,5 @@
 // LdacSource: user-mode LDAC A2DP source for Windows, on BTstack over a
-// USB Bluetooth controller bound to WinUSB (the Intel AX201 here). Works with
+// USB Bluetooth controller bound to WinUSB (tested: the Intel AX201). Works with
 // Secure Boot on: no kernel driver of ours is involved.
 //
 //   main.c       startup, options, BTstack/HCI bring-up, clean shutdown
@@ -197,6 +197,21 @@ bool     SourcePaging(void);                             // an outgoing connecti
 #ifdef LDAC_PROFILE
 void     ProfStart(const char *Dir);
 #endif
+
+// The controller answered Read RSSI (dB off its golden range, 0 = in it).
+void     SourceOnRssi(int Rssi);
+
+// The USB Bluetooth adapter (adapter.c).
+#define USB_VID_INTEL 0x8087
+enum { ADAPTER_NONE, ADAPTER_WINUSB, ADAPTER_WINDOWS };
+typedef struct {
+    int      Owner;              // whose driver is on it
+    uint16_t Vid, Pid;
+    bool     Switchable;         // winusb\install.ps1 can move it to WinUSB and back
+    char     Name[64];           // "Intel AX201 (USB 8087:0026)"
+} ADAPTER;
+bool        AdapterFind(ADAPTER *A);
+const char *AdapterModel(uint16_t Vid, uint16_t Pid);
 
 // Intel firmware (intel_fw.c): opens the transport (a const hci_transport_t *)
 // and, if the controller is in its bootloader, loads ibt-*.sfi/.ddc from Dir.

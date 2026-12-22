@@ -31,7 +31,6 @@
 #define APP_CLASS      L"LdacSourceTray"
 #define APP_MUTEX      L"Local\\LdacSourceTray"
 #define INI_SECTION    "LdacSource"
-#define AX201_HWID     L"VID_8087&PID_0026"
 
 #define WM_APP_TRAY        (WM_APP + 1)
 #define WM_APP_STATUS      (WM_APP + 2)
@@ -335,38 +334,21 @@ SystemDark(void)
 // ---------------------------------------------------------------------------
 // Bluetooth adapter: who has it?
 
-enum { ADAPTER_NONE, ADAPTER_WINUSB, ADAPTER_WINDOWS };
-
 static int
 AdapterOwner(void)
 {
-    HDEVINFO h = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    SP_DEVINFO_DATA d;
-    DWORD i;
-    int r = ADAPTER_NONE;
+    ADAPTER a;
+    AdapterFind(&a);
+    return a.Owner;
+}
 
-    if (h == INVALID_HANDLE_VALUE) {
-        return ADAPTER_NONE;
-    }
-    d.cbSize = sizeof(d);
-    for (i = 0; r == ADAPTER_NONE && SetupDiEnumDeviceInfo(h, i, &d); i++) {
-        WCHAR ids[2048] = { 0 }, svc[64] = { 0 }, *p;
-        bool match = false;
-        if (!SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_HARDWAREID, NULL, (BYTE *)ids, sizeof(ids) - 4, NULL)) {
-            continue;
-        }
-        for (p = ids; *p && !match; p += wcslen(p) + 1) {
-            CharUpperW(p);
-            match = wcsstr(p, AX201_HWID) != NULL;
-        }
-        if (!match) {
-            continue;
-        }
-        SetupDiGetDeviceRegistryPropertyW(h, &d, SPDRP_SERVICE, NULL, (BYTE *)svc, sizeof(svc) - 2, NULL);
-        r = !_wcsicmp(svc, L"WinUSB") ? ADAPTER_WINUSB : ADAPTER_WINDOWS;
-    }
-    SetupDiDestroyDeviceInfoList(h);
-    return r;
+// Can the switch scripts move it between WinUSB and Windows? (Intel's; others
+// were put on WinUSB by hand and stay there.)
+static bool
+AdapterSwitchable(void)
+{
+    ADAPTER a;
+    return AdapterFind(&a) && a.Switchable;
 }
 
 // The console LdacSource.exe would hold the adapter: BTstack's WinUSB open is exclusive.
@@ -1379,10 +1361,10 @@ Quit(bool Rebind)
 {
     HideFlyout();
     if (g_EngineAlive) {
-        g_After = Rebind ? AFTER_QUIT_REBIND : AFTER_QUIT;
+        g_After = Rebind && AdapterSwitchable() ? AFTER_QUIT_REBIND : AFTER_QUIT;
         EnginePost(CmdQuit, 0, NULL);
         SetTimer(g_Wnd, TIMER_FORCE_QUIT, 8000, NULL);
-    } else if (Rebind && !g_Switching && AdapterOwner() == ADAPTER_WINUSB) {
+    } else if (Rebind && !g_Switching && AdapterOwner() == ADAPTER_WINUSB && AdapterSwitchable()) {
         g_QuitAfterSwitch = true;
         StartSwitch(false);
     } else if (!g_Switching) {
@@ -2382,8 +2364,16 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
         rc = EngineMain();
         SetEvent(g_EngineDone);
         PostMessageW(g_Wnd, WM_APP_ENGINE_DONE, (WPARAM)rc, 0);
+    } else if (owner == ADAPTER_WINDOWS && !AdapterSwitchable()) {
+        ADAPTER a;
+        char msg[200];
+        AdapterFind(&a);
+        LOG("tray: %s is on Windows' driver, and only Intel adapters can be switched from here", a.Name);
+        snprintf(msg, sizeof(msg), "%s has Windows' driver. Put it on WinUSB yourself (with Zadig, see the README), "
+                 "then Restart.", a.Name);
+        SetState(LinkError, msg);
     } else if (owner == ADAPTER_WINDOWS) {
-        LOG("tray: the AX201 is on Windows' Bluetooth driver%s", g_Elevated ? ": taking it" : "");
+        LOG("tray: the adapter is on Windows' Bluetooth driver%s", g_Elevated ? ": taking it" : "");
         SetState(LinkWindows, NULL);
         if (g_Elevated) {
             // Started by the logon task (or Quit gave the adapter back last time):
@@ -2391,8 +2381,8 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
             PostMessageW(g_Wnd, WM_APP_COMMAND, IDM_USELDAC, 0);
         }
     } else {
-        LOG("tray: no Intel AX201 Bluetooth adapter (USB 8087:0026) found");
-        SetState(LinkError, "No Intel AX201 Bluetooth adapter (USB 8087:0026) found.");
+        LOG("tray: no USB Bluetooth adapter found");
+        SetState(LinkError, "No USB Bluetooth adapter found.");
     }
 
     WaitForSingleObject(ui, INFINITE);

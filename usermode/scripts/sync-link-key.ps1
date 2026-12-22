@@ -293,9 +293,9 @@ function Get-WindowsLinkKey([byte[]] $adapter, [byte[]] $device) {
     , $k
 }
 
-function Get-Ax201Service {
-    # 'BTHUSB' while Windows' stack owns the AX201, 'WinUSB' while LdacSource can use it.
-    $d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object InstanceId -like 'USB\VID_8087&PID_0026\*' | Select-Object -First 1
+function Get-AdapterService {
+    # 'BTHUSB' while Windows' stack owns the (Intel) adapter, 'WinUSB' while LdacSource can use it.
+    $d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\VID_8087&PID_*' -and $_.Service -in 'BTHUSB', 'WinUSB' } | Select-Object -First 1
     if (-not $d) { return $null }
     (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue).Data
 }
@@ -348,8 +348,8 @@ try {
 }
 
 function Show-State {
-    $svc = Get-Ax201Service
-    Write-Host "Headset $devText, adapter $((ConvertTo-HexText $adAddr ':').ToUpperInvariant()), AX201 driver: $(if ($svc) { $svc } else { 'not found' })"
+    $svc = Get-AdapterService
+    Write-Host "Headset $devText, adapter $((ConvertTo-HexText $adAddr ':').ToUpperInvariant()), adapter driver: $(if ($svc) { $svc } else { 'not found' })"
     Write-Host ("  Windows : {0}" -f $(if ($winKey) { "key " + (Get-KeyFingerprint $winKey) } else { 'no key (never paired in Windows?)' }))
     if ($btKey) {
         Write-Host ("  BTstack : key {0}, type {1} ({2}), slot BTL{3}, seq {4}" -f (Get-KeyFingerprint $btKey.Key), $btKey.Type, $KeyTypeNames[[int] $btKey.Type], ($btKey.Tag -band 0xff), $btKey.Seq)
@@ -374,8 +374,8 @@ if ($ToWindows) {
     [LdacRegBackup]::WriteBinary((Get-WindowsKeysPath $adAddr), (ConvertTo-HexText $devAddr), $k)
     $winKey = Get-WindowsLinkKey $adAddr $devAddr
     Write-Host "Wrote BTstack's key for $devText into Windows' key store."
-    if ((Get-Ax201Service) -eq 'BTHUSB') {
-        Write-Warning "Windows' Bluetooth stack is running and may still use the key it loaded. Disable and re-enable the AX201 in Device Manager (or reboot) before connecting."
+    if ((Get-AdapterService) -eq 'BTHUSB') {
+        Write-Warning "Windows' Bluetooth stack is running and may still use the key it loaded. Disable and re-enable the adapter in Device Manager (or reboot) before connecting."
     }
     Show-State
     return

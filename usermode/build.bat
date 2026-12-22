@@ -1,9 +1,10 @@
 @echo off
 rem Builds LdacSource.exe: the user-mode LDAC A2DP source (BTstack over the
-rem Intel AX201 on WinUSB). No CMake. Run from PowerShell:
+rem PC's Bluetooth adapter on WinUSB). No CMake. Run from PowerShell:
 rem   cmd /c usermode\build.bat          (app only, reuses btstack.lib)
 rem   cmd /c usermode\build.bat full     (rebuild BTstack too)
 rem   cmd /c usermode\build.bat prof     (with the sampling profiler: out\profile.txt)
+rem   cmd /c usermode\build.bat test     (simulations only: Adaptive bitrate, Intel firmware loading)
 rem Where things are (environment variables, each optional):
 rem   compiler  cl on PATH (a Visual Studio "x64 Native Tools" prompt), else the
 rem             portable MSVC + Windows SDK under TOOLS
@@ -50,6 +51,7 @@ set CF=/nologo /c /O2 /W1 /MT /Zi /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEA
 if /i "%1"=="full" del /q "%OUT%\btstack.lib" 2>nul
 set PROF=
 if /i "%1"=="prof" set PROF=/DLDAC_PROFILE
+if /i "%1"=="test" goto app
 if exist "%OUT%\btstack.lib" goto app
 
 rem --- BTstack library (same source globs as the proven test build, minus mesh/modplayer/demo code).
@@ -73,12 +75,24 @@ rem --- libldac (Sony, Apache-2.0), float build for user mode.
 set LF=/nologo /c /O2 /W1 /MT /Zi /D_CRT_SECURE_NO_WARNINGS /FI"%U%\compat\ldac_compat.h" /I"%U%\compat" ^
  /I"%LDAC%\inc" /I"%LDAC%\src" /I"%LDAC%\abr\inc" /Fd"%OBJ%\app.pdb" /Fo"%OBJ%\\"
 cl %LF% "%LDAC%\src\ldaclib.c" "%LDAC%\src\ldacBT.c" "%LDAC%\abr\src\ldacBT_abr.c" || exit /b 1
+if /i not "%1"=="test" goto notest
+cl /nologo /O2 /W3 /MT /D_CRT_SECURE_NO_WARNINGS /I"%LDAC%\inc" /I"%LDAC%\abr\inc" /Fo"%OBJ%\\" /Fe"%OUT%\abr_sim.exe" ^
+ "%U%\tests\abr_sim.c" "%U%\abr.c" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" || exit /b 1
+"%OUT%\abr_sim.exe" %2 || exit /b 1
+if not exist "%OUT%\btstack.lib" (echo No btstack.lib yet: firmware loader not tested & exit /b 0)
+if not exist "%OBJ%\fwtest" mkdir "%OBJ%\fwtest"
+cl %CF% /Fo"%OBJ%\fwtest\\" /Fd"%OBJ%\fwtest\t.pdb" "%U%\tests\intel_fw_sim.c" "%U%\intel_fw.c" || exit /b 1
+link /nologo /OUT:"%OUT%\intel_fw_sim.exe" "%OBJ%\fwtest\intel_fw_sim.obj" "%OBJ%\fwtest\intel_fw.obj" "%OUT%\btstack.lib" ^
+ setupapi.lib winusb.lib advapi32.lib user32.lib || exit /b 1
+"%OUT%\intel_fw_sim.exe" "%FIRMWARE%" "%OBJ%\fwtest"
+exit /b
+:notest
 
 rem --- The app.
 set AF=/nologo /c /O2 /W3 /MT /Zi /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /utf-8 %INC% ^
  /I"%LDAC%\inc" /I"%LDAC%\abr\inc" /Fd"%OBJ%\app.pdb" /Fo"%OBJ%\\" %PROF%
 cl %AF% "%U%\main.c" "%U%\log.c" "%U%\fifo.c" "%U%\source.c" "%U%\avrcp_vol.c" "%U%\status.c" ^
- "%U%\devices.c" "%U%\hfp_link.c" "%U%\fastpair.c" "%U%\intel_fw.c" "%U%\prof.c" || exit /b 1
+ "%U%\devices.c" "%U%\hfp_link.c" "%U%\fastpair.c" "%U%\intel_fw.c" "%U%\adapter.c" "%U%\abr.c" "%U%\prof.c" || exit /b 1
 cl %AF% /EHsc "%U%\capture.cpp" "%U%\aac.cpp" || exit /b 1
 rem The tray app: main.c again without its console main(), plus the UI.
 cl %AF% /DLDAC_TRAY /Fo"%OBJ%\main_tray.obj" "%U%\main.c" || exit /b 1
@@ -88,7 +102,7 @@ rem Icon + version information (res\LdacSource.rc, version.h).
 %RC% /nologo /d TRAY /fo "%OBJ%\LdacSourceTray.res" "%U%\res\LdacSource.rc" || exit /b 1
 
 set ENGINE="%OBJ%\log.obj" "%OBJ%\fifo.obj" "%OBJ%\source.obj" "%OBJ%\avrcp_vol.obj" "%OBJ%\capture.obj" "%OBJ%\aac.obj" ^
- "%OBJ%\status.obj" "%OBJ%\devices.obj" "%OBJ%\hfp_link.obj" "%OBJ%\fastpair.obj" "%OBJ%\intel_fw.obj" "%OBJ%\prof.obj" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" "%OUT%\btstack.lib" ^
+ "%OBJ%\status.obj" "%OBJ%\devices.obj" "%OBJ%\hfp_link.obj" "%OBJ%\fastpair.obj" "%OBJ%\intel_fw.obj" "%OBJ%\adapter.obj" "%OBJ%\abr.obj" "%OBJ%\prof.obj" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" "%OUT%\btstack.lib" ^
  setupapi.lib winusb.lib advapi32.lib user32.lib ole32.lib avrt.lib winmm.lib uuid.lib ^
  mfplat.lib mfuuid.lib wmcodecdspuuid.lib dbghelp.lib
 

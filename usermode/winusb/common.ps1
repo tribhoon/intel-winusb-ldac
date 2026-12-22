@@ -1,42 +1,45 @@
-# Shared by install.ps1 and revert.ps1: the AX201's device node, forcing a driver onto it (what
+# Shared by install.ps1 and revert.ps1: the adapter's device node, forcing a driver onto it (what
 # devcon "update" does: newdev.dll UpdateDriverForPlugAndPlayDevices), and where state goes.
 $ErrorActionPreference = 'Stop'
-$Ax201VidPid = 'VID_8087&PID_0026'
+# The adapters the INF lists (USB\VID_8087&PID_xxxx).
+$AdapterIds  = @(Get-Content (Join-Path $PSScriptRoot 'ax201_winusb.inf') |
+    ForEach-Object { if ($_ -match 'USB\\(VID_\w{4}&PID_\w{4})\s*$') { $matches[1] } })
 $OutDir      = Join-Path $PSScriptRoot '..\out'
 $SavedDriver = Join-Path $OutDir 'windows-bt-driver.txt'     # Windows' INF before the swap
 
-if (-not ('Ax201.NewDev' -as [type])) {
-    Add-Type -Namespace Ax201 -Name NewDev -MemberDefinition @'
+if (-not ('LdacSource.NewDev' -as [type])) {
+    Add-Type -Namespace LdacSource -Name NewDev -MemberDefinition @'
 [DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr hwnd, string hardwareId,
     string fullInfPath, uint installFlags, out bool rebootRequired);
 '@
 }
 
-function Get-Ax201 {
-    $d = Get-PnpDevice -PresentOnly | Where-Object InstanceId -like "USB\$Ax201VidPid\*" | Select-Object -First 1
-    if (-not $d) { throw "No Intel AX201 Bluetooth adapter (USB $Ax201VidPid) is present." }
+function Get-Adapter {
+    $d = Get-PnpDevice -PresentOnly | Where-Object {
+        $_.InstanceId -match '^USB\\(VID_\w{4}&PID_\w{4})\\' -and $AdapterIds -contains $matches[1]
+    } | Select-Object -First 1
+    if (-not $d) { throw 'No Intel Bluetooth adapter that ax201_winusb.inf lists is present.' }
     $d
 }
 
-# The device's most specific hardware ID (USB\VID_8087&PID_0026&REV_xxxx).
-function Get-Ax201HardwareId {
-    $ids = (Get-PnpDeviceProperty -InstanceId (Get-Ax201).InstanceId -KeyName DEVPKEY_Device_HardwareIds).Data
-    $ids | Select-Object -First 1
+# The device's hardware IDs, the most specific first (USB\VID_8087&PID_0026&REV_xxxx).
+function Get-AdapterHardwareIds {
+    (Get-PnpDeviceProperty -InstanceId (Get-Adapter).InstanceId -KeyName DEVPKEY_Device_HardwareIds).Data
 }
 
-function Get-Ax201DriverInf {
-    (Get-PnpDeviceProperty -InstanceId (Get-Ax201).InstanceId -KeyName DEVPKEY_Device_DriverInfPath).Data
+function Get-AdapterDriverInf {
+    (Get-PnpDeviceProperty -InstanceId (Get-Adapter).InstanceId -KeyName DEVPKEY_Device_DriverInfPath).Data
 }
 
 function Install-ForcedDriver([string]$Inf) {
-    $id = Get-Ax201HardwareId
     $reboot = $false
-    $ok = [Ax201.NewDev]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $id, $Inf, 1, [ref]$reboot)  # 1 = INSTALLFLAG_FORCE
-    if (-not $ok) {
-        throw ("UpdateDriverForPlugAndPlayDevices({0}, {1}) failed, error {2}" -f $id, $Inf,
-               [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    foreach ($id in Get-AdapterHardwareIds) {
+        $ok = [LdacSource.NewDev]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $id, $Inf, 1, [ref]$reboot)  # 1 = INSTALLFLAG_FORCE
+        if ($ok) { break }
+        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()     # the INF may list only a less specific one
     }
+    if (-not $ok) { throw "UpdateDriverForPlugAndPlayDevices($id, $Inf) failed, error $err" }
     if ($reboot) { Write-Host 'Windows asks for a reboot to finish.' }
 }
 
@@ -57,13 +60,13 @@ function Get-StoreDrivers {
 }
 
 # After a driver swap the adapter re-enumerates for a few seconds: wait for it, never throw.
-function Show-Ax201 {
+function Show-Adapter {
     for ($i = 0; $i -lt 20; $i++) {
         try {
-            $x = Get-Ax201
+            $x = Get-Adapter
             $svc = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName DEVPKEY_Device_Service).Data
             Write-Host ("{0}  [{1}]  service={2}  inf={3}  status={4}" -f $x.FriendlyName, $x.Class, $svc,
-                        (Get-Ax201DriverInf), $x.Status)
+                        (Get-AdapterDriverInf), $x.Status)
             return
         } catch {
             Start-Sleep -Milliseconds 500

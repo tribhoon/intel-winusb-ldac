@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Gives the Intel AX201 Bluetooth adapter to WinUSB, so LdacSource (BTstack) can drive it.
+  Gives the Intel Bluetooth adapter to WinUSB, so LdacSource (BTstack) can drive it.
   Windows has no Bluetooth of its own until revert.ps1 runs.
 
 .DESCRIPTION
@@ -27,7 +27,7 @@ if (-not $ToolsRoot) { $ToolsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\.
 
 # 1. What Windows uses now (unless it's already ours).
 $ours = @(Get-StoreDrivers | Where-Object Original -eq 'ax201_winusb.inf' | ForEach-Object Published)
-$current = Get-Ax201DriverInf
+$current = Get-AdapterDriverInf
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 if ($current -and $ours -notcontains $current) {
     Set-Content -Path $SavedDriver -Value $current
@@ -84,4 +84,4 @@ if ($signtool) {
 pnputil /add-driver (Join-Path $pkg 'ax201_winusb.inf') | Out-Host
 if ($LASTEXITCODE) { throw 'pnputil /add-driver failed' }
 Install-ForcedDriver (Join-Path $pkg 'ax201_winusb.inf')
-Show-Ax201
+Show-Adapter

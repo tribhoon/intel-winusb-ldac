@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Gives the Intel AX201 Bluetooth adapter back to Windows' own driver and removes the WinUSB
+  Gives the Intel Bluetooth adapter back to Windows' own driver and removes the WinUSB
   package from the driver store.
 
 .DESCRIPTION
@@ -28,4 +28,4 @@ Install-ForcedDriver $Inf
 foreach ($d in Get-StoreDrivers | Where-Object Original -eq 'ax201_winusb.inf') {
     pnputil /delete-driver $d.Published | Out-Host
 }
-Show-Ax201
+Show-Adapter

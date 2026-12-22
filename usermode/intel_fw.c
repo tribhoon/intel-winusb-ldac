@@ -1,4 +1,4 @@
-// LdacSource: Intel firmware loader for legacy-format controllers (the AX201).
+// LdacSource: Intel firmware loader for Intel controllers.
 //
 // After a cold boot the AX201 comes up in its bootloader, and only the Intel
 // driver loads its firmware, which it doesn't do once the adapter is on WinUSB.
@@ -10,6 +10,11 @@
 // setup): Read Version -> Secure Boot Params -> .sfi (CSS header, public key,
 // signature, then the 4-byte-aligned command groups) -> Intel Reset into the
 // boot address the .sfi names -> wait for "booted" -> .ddc -> event mask.
+//
+// Newer controllers (AX210 on) answer Read Version in TLV format, name their
+// file by chip instead (ibt-<cnvi>-<cnvr>) and check an ECDSA signature, or
+// first take a small loader (-iml) that takes the firmware (BE200). Written from
+// Linux's btintel.c too, but only tried on an AX201: there's no such card here.
 //
 // Derived from BTstack's loader: Copyright (C) 2018 BlueKitchen GmbH, under
 // BTstack's license (redistribution for personal, non-commercial use, keeping
@@ -25,6 +30,7 @@
 #define STEP_TIMEOUT_MS     5000    // no answer to a step: give up (Linux waits 5 s for the boot)
 #define FRAGMENT_MAX        252     // Intel Secure Send fragment (Linux's btintel_secure_send)
 #define RSA_HEADER_LEN      644     // CSS 128 + public key 256 + exponent 4 + signature 256
+#define ECDSA_HEADER_LEN    320     // after the RSA one in newer files: CSS 128 + public key 96 + signature 96
 #define DEFAULT_BOOT_ADDR   0x00040800
 
 #define OP_RESET            0x0C03
@@ -58,9 +64,14 @@ static struct {
     const uint8_t *Reply;           // ... and its return parameters (status first)
     uint8_t     ReplyLen;
     char        Dir[MAX_PATH];
-    char        Name[64];           // ibt-<variant>-<revision>-<fw revision>
+    char        Name[80];           // ibt-..., without extension
     // the bootloader's version
     uint8_t     HwVariant, HwRevision, FwRevision;
+    // ... of a newer controller
+    bool        Tlv, Ecdsa;
+    uint8_t     Image;              // what's running: 1 bootloader, 2 loader (IML), 3 firmware
+    uint32_t    CnviTop, CnvrTop, CnviBt;
+    char        FwId[32];
     // the .sfi in memory, and where we are in it
     uint8_t    *Fw;
     size_t      FwLen;
@@ -203,12 +214,17 @@ static bool
 NextBlock(void)
 {
     size_t len = 0;
+    const uint8_t *hdr = F.Fw + (F.Ecdsa ? RSA_HEADER_LEN : 0);
 
+    // Newer files have an ECDSA header after the RSA one; the controller says which it checks.
     switch (F.Block++) {
-    case 0: F.FragType = 0x00; F.Frag = F.Fw;       F.FragLeft = 128; return true;  // CSS header
-    case 1: F.FragType = 0x03; F.Frag = F.Fw + 128; F.FragLeft = 256; return true;  // public key
-    case 2: F.FragType = 0x02; F.Frag = F.Fw + 388; F.FragLeft = 256;               // signature (after the exponent)
-        F.Pos = RSA_HEADER_LEN;
+    case 0: F.FragType = 0x00; F.Frag = hdr; F.FragLeft = 128; return true;                     // CSS header
+    case 1: F.FragType = 0x03; F.Frag = hdr + 128; F.FragLeft = F.Ecdsa ? 96 : 256; return true; // public key
+    case 2:                                                                                     // signature
+        F.FragType = 0x02;
+        F.Frag = hdr + (F.Ecdsa ? 224 : 388);       // (RSA: after the exponent)
+        F.FragLeft = F.Ecdsa ? 96 : 256;
+        F.Pos = RSA_HEADER_LEN + (F.Tlv && F.HwVariant >= 0x17 ? ECDSA_HEADER_LEN : 0);
         return true;
     default:
         break;
@@ -288,6 +304,14 @@ Step(void)
 
     case ST_WAIT_BOOTED:
         if (!F.Booted) return;
+        if (F.Tlv && F.Image == 1 && F.HwVariant >= 0x1E) {
+            // That was the loader: ask again, and load the firmware itself.
+            free(F.Fw);
+            F.Fw = NULL;
+            F.State = ST_VERSION;
+            Step();
+            break;
+        }
         LOG("Intel firmware: running (%u ms after start)", (unsigned)((NowTicks() - F.Start) / TICKS_PER_MS));
         if (!LoadFile("ddc", &F.Ddc, &F.DdcLen, false)) {
             LOG("Intel firmware: going on without the .ddc (default device configuration)");
@@ -327,6 +351,89 @@ Step(void)
     }
 }
 
+// The .sfi is wanted: load it and get ready to send it.
+static bool
+StartFirmware(void)
+{
+    size_t header = RSA_HEADER_LEN + (F.Tlv && F.HwVariant >= 0x17 ? ECDSA_HEADER_LEN : 0);
+
+    if (!LoadFile("sfi", &F.Fw, &F.FwLen, false)) {
+        LOG("Intel firmware: get %s.sfi and .ddc from linux-firmware's intel folder and put them next to the exe "
+            "(see firmware\\README.md)", F.Name);
+        Finish(1);
+        return false;
+    }
+    if (F.FwLen < header) {
+        Fail("the .sfi is too short");
+        return false;
+    }
+    if (header > RSA_HEADER_LEN && (F.Fw[RSA_HEADER_LEN] != 0x06 ||
+                                    little_endian_read_32(F.Fw, RSA_HEADER_LEN + 8) != 0x00020000)) {
+        Fail("the .sfi has no ECDSA header, so it isn't for this controller");
+        return false;
+    }
+    LOG("Intel firmware: the controller is in its bootloader: loading %s.sfi (%zu bytes)", F.Name, F.FwLen);
+    F.BootAddr = F.Tlv ? 0 : DEFAULT_BOOT_ADDR;
+    F.Block = 0;
+    F.FragLeft = 0;
+    F.Loaded = F.Booted = false;
+    F.State = ST_FIRMWARE;
+    return true;
+}
+
+// A chip's type and step as its file name has them, bytes swapped.
+static unsigned
+ChipName(uint32_t Top)
+{
+    uint16_t v = (uint16_t)(((Top & 0xFFF) << 4) | ((Top >> 24) & 0x0F));
+    return (unsigned)(uint16_t)((v << 8) | (v >> 8));
+}
+
+// Read Version from a newer controller: status, then type/length/value items.
+static void
+OnVersionTlv(void)
+{
+    const uint8_t *r = F.Reply;
+    unsigned i = 1, cce = 0, sbe = 0;
+
+    F.Tlv = true;
+    F.Image = 0;
+    F.FwId[0] = 0;
+    while (i + 2 <= F.ReplyLen && i + 2 + r[i + 1] <= F.ReplyLen) {
+        const uint8_t *v = &r[i + 2];
+        uint8_t len = r[i + 1];
+        if (r[i] == 0x10 && len >= 4) F.CnviTop = little_endian_read_32(v, 0);
+        if (r[i] == 0x11 && len >= 4) F.CnvrTop = little_endian_read_32(v, 0);
+        if (r[i] == 0x12 && len >= 4) F.CnviBt  = little_endian_read_32(v, 0);
+        if (r[i] == 0x1C && len >= 1) F.Image = v[0];
+        if (r[i] == 0x2E && len >= 1) cce = v[0];
+        if (r[i] == 0x2F && len >= 1) sbe = v[0];
+        if (r[i] == 0x50) snprintf(F.FwId, sizeof(F.FwId), "%.*s", len, (const char *)v);
+        i += 2 + len;
+    }
+    F.HwVariant = (F.CnviBt >> 16) & 0x3F;
+    LOG("Intel firmware: controller variant 0x%02X, chips %08X/%08X, image %u", F.HwVariant, F.CnviTop, F.CnvrTop,
+        F.Image);
+    if (F.Image == 3) {
+        LOG("Intel firmware: already running");
+        Finish(0);
+        return;
+    }
+    if (F.Image != 1 && F.Image != 2) {
+        Fail("the controller didn't say what it's running");
+        return;
+    }
+    if (cce) {
+        Fail("this bootloader wants a firmware loading method we don't do (limited CCE)");
+        return;
+    }
+    F.Ecdsa = sbe == 1 && F.HwVariant >= 0x17;
+    snprintf(F.Name, sizeof(F.Name), "ibt-%04x-%04x%s%s", ChipName(F.CnviTop), ChipName(F.CnvrTop),
+             F.HwVariant < 0x1E ? "" : F.Image == 1 ? "-iml" : F.FwId[0] ? "-" : "",
+             F.HwVariant >= 0x1E && F.Image == 2 ? F.FwId : "");
+    StartFirmware();
+}
+
 static void
 OnVersion(void)
 {
@@ -338,7 +445,7 @@ OnVersion(void)
         return;
     }
     if (F.ReplyLen != 10 || r[1] != 0x37) {
-        Fail("this controller answers in Intel's new (TLV) format, i.e. it's newer than the AX201: not supported");
+        OnVersionTlv();
         return;
     }
     F.HwVariant = r[2];
@@ -356,6 +463,8 @@ OnVersion(void)
         return;
     }
     switch (F.HwVariant) {
+    case 0x0B: case 0x0C:                           // SfP, WsP (8260, 8265): OnBootParams names the file
+        break;
     case 0x11: case 0x12: case 0x13: case 0x14:     // JfP, ThP, HrP, CcP
         snprintf(F.Name, sizeof(F.Name), "ibt-%u-%u-%u", F.HwVariant, F.HwRevision, F.FwRevision);
         break;
@@ -383,20 +492,10 @@ OnBootParams(void)
         Fail("this bootloader wants a firmware loading method we don't do (limited CCE)");
         return;
     }
-    if (!LoadFile("sfi", &F.Fw, &F.FwLen, false)) {
-        Finish(1);
-        return;
+    if (F.HwVariant <= 0x0C) {
+        snprintf(F.Name, sizeof(F.Name), "ibt-%u-%u", F.HwVariant, little_endian_read_16(F.Reply, 4));
     }
-    if (F.FwLen < RSA_HEADER_LEN) {
-        Fail("the .sfi is too short");
-        return;
-    }
-    LOG("Intel firmware: the controller is in its bootloader: loading %s.sfi (%zu bytes)", F.Name, F.FwLen);
-    F.BootAddr = DEFAULT_BOOT_ADDR;
-    F.Block = 0;
-    F.FragLeft = 0;
-    F.Loaded = F.Booted = false;
-    F.State = ST_FIRMWARE;
+    StartFirmware();
 }
 
 static void
