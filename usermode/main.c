@@ -248,6 +248,7 @@ PrintUsage(void)
            "  --btlog              BTstack info log lines into LdacSource.log (debugging)\n"
            "  --flush <ms>         flush undelivered packets after this long (default 500, max 1280; 0 = never)\n"
            "  --inflight <n>       media packets the controller may hold at once (default 0 = no limit; 2 is too few for 990k)\n"
+           "  --fake-weak <s>      test: pretend the signal is very weak for the first <s> seconds, after 5\n"
            "  --for <s>            exit cleanly after <s> seconds (scripts, tests)\n"
            "  --scan <s>           search for headsets for <s> seconds at start (results in the log)\n"
            "  --test <s>           no Bluetooth: capture + LDAC 990k (or --codec aac) encode for <s> seconds,\n"
@@ -354,6 +355,9 @@ EngineParseArgs(int argc, char **argv, bool *List)
             i++;
         } else if (!strcmp(a, "--inflight") && v) {
             g_Set.MaxInFlight = (uint32_t)atoi(v);
+            i++;
+        } else if (!strcmp(a, "--fake-weak") && v) {
+            g_Set.FakeWeakSeconds = (uint32_t)atoi(v);
             i++;
         } else if (!strcmp(a, "--lescan") && v) {
             g_LeScanSeconds = (uint32_t)atoi(v);

@@ -27,7 +27,7 @@ What it does (tuned on a realme TechLife Studio H1):
 cmd /c usermode\build.bat          # app (reuses out\btstack.lib)
 cmd /c usermode\build.bat full     # BTstack too
 cmd /c usermode\build.bat prof     # with the sampling profiler (below)
-cmd /c usermode\build.bat test     # simulations: adaptive bitrate, Intel firmware loading
+cmd /c usermode\build.bat test     # simulations: adaptive bitrate, buffer stretching, Intel firmware loading
 ```
 
 What the build needs, found through environment variables (all optional):
@@ -172,7 +172,7 @@ to Microsoft's inbox `winusb.sys`; no driver binary of ours loads, so Secure Boo
 ## Release zip and Start menu
 
 `scripts\make-release.ps1` (after `build.bat`) writes `out\release\LdacSource-<version>.zip`
-(version from `version.h`, now 0.4.0). It keeps the repo's layout (`out\` with the exes and the
+(version from `version.h`, now 0.4.1). It keeps the repo's layout (`out\` with the exes and the
 Intel firmware, `scripts\`, `winusb\`, this README) because the exes and scripts find each other
 that way. It leaves out link keys, the ini, logs and .pdb files, and ships the WinUSB catalog
 unsigned: `winusb\install.ps1` signs it on the PC it installs on (it uses Inf2Cat and signtool
@@ -366,6 +366,18 @@ when walking away, yet dropped to 660k for some 350 blips of 30-40 ms that nobod
 
 At the far end there's a floor: around -25 the link doesn't always carry even AAC's 128 kbps, so
 no bitrate prevents dropouts there. AAC and SBC run at a fixed bitrate.
+
+## Edge of range: a bigger buffer
+
+Where even 330k gets stuck now and then, only a bigger buffer in the headset helps. When the
+signal is very weak (-18 or worse), LdacSource grows it from the lead-in to about 200 ms while
+playing, and shrinks it back once the signal has been above -12 for 3 s. It does so by repeating
+(later skipping) 3-20 ms of audio at a time where the waveform matches, crossfaded, so there's
+no gap and the pitch stays (`stretch.c`). Growing takes under a second, shrinking a few.
+
+Meanwhile the sound is up to 100 ms later. It works for every codec, but not in low-latency mode
+or with a fixed `--lead`, nor with an adapter that reports plain dBm. `--fake-weak <s>` pretends
+a very weak signal, to try it at the desk.
 
 ## Wi-Fi on 2.4 GHz
 

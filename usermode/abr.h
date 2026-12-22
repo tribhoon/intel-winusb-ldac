@@ -19,6 +19,7 @@ typedef struct {
     uint64_t    RssiAt;                 // ms: the last reading
     bool        RssiRelative;           // it means "dB off the golden range" (see AbrRssi)
     int         Ceiling;                // the highest level worth trying at this signal
+    bool        VeryWeak;               // the edge of range (AbrVeryWeak)
     bool        RangeBack;              // the ceiling lifted since the last step down
     // Backlog.
     uint64_t    LastAt, TroubleAt, CleanAt;
@@ -37,6 +38,7 @@ void AbrInit(ABR *A);
 void AbrReset(ABR *A, int Level);       // a new stream: keeps the signal's history
 void AbrLinkLost(ABR *A);
 void AbrRssi(ABR *A, uint64_t NowMs, int Rssi);
+bool AbrVeryWeak(const ABR *A);         // time for a bigger buffer, whatever the codec
 int  AbrCeiling(const ABR *A, uint64_t NowMs);
 bool AbrUpdate(ABR *A, uint64_t NowMs, uint32_t LagMs, uint32_t NormalMs, uint32_t LeadMs);
 

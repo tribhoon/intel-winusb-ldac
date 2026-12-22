@@ -79,6 +79,9 @@ if /i not "%1"=="test" goto notest
 cl /nologo /O2 /W3 /MT /D_CRT_SECURE_NO_WARNINGS /I"%LDAC%\inc" /I"%LDAC%\abr\inc" /Fo"%OBJ%\\" /Fe"%OUT%\abr_sim.exe" ^
  "%U%\tests\abr_sim.c" "%U%\abr.c" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" || exit /b 1
 "%OUT%\abr_sim.exe" %2 || exit /b 1
+cl /nologo /O2 /W3 /MT /D_CRT_SECURE_NO_WARNINGS /Fo"%OBJ%\\" /Fe"%OUT%\stretch_sim.exe" ^
+ "%U%\tests\stretch_sim.c" "%U%\stretch.c" || exit /b 1
+"%OUT%\stretch_sim.exe" || exit /b 1
 if not exist "%OUT%\btstack.lib" (echo No btstack.lib yet: firmware loader not tested & exit /b 0)
 if not exist "%OBJ%\fwtest" mkdir "%OBJ%\fwtest"
 cl %CF% /Fo"%OBJ%\fwtest\\" /Fd"%OBJ%\fwtest\t.pdb" "%U%\tests\intel_fw_sim.c" "%U%\intel_fw.c" || exit /b 1
@@ -92,7 +95,7 @@ rem --- The app.
 set AF=/nologo /c /O2 /W3 /MT /Zi /D_CRT_SECURE_NO_WARNINGS /DWIN32_LEAN_AND_MEAN /utf-8 %INC% ^
  /I"%LDAC%\inc" /I"%LDAC%\abr\inc" /Fd"%OBJ%\app.pdb" /Fo"%OBJ%\\" %PROF%
 cl %AF% "%U%\main.c" "%U%\log.c" "%U%\fifo.c" "%U%\source.c" "%U%\avrcp_vol.c" "%U%\status.c" ^
- "%U%\devices.c" "%U%\hfp_link.c" "%U%\fastpair.c" "%U%\intel_fw.c" "%U%\adapter.c" "%U%\abr.c" "%U%\prof.c" || exit /b 1
+ "%U%\devices.c" "%U%\hfp_link.c" "%U%\fastpair.c" "%U%\intel_fw.c" "%U%\adapter.c" "%U%\abr.c" "%U%\stretch.c" "%U%\prof.c" || exit /b 1
 cl %AF% /EHsc "%U%\capture.cpp" "%U%\aac.cpp" || exit /b 1
 rem The tray app: main.c again without its console main(), plus the UI.
 cl %AF% /DLDAC_TRAY /Fo"%OBJ%\main_tray.obj" "%U%\main.c" || exit /b 1
@@ -102,7 +105,7 @@ rem Icon + version information (res\LdacSource.rc, version.h).
 %RC% /nologo /d TRAY /fo "%OBJ%\LdacSourceTray.res" "%U%\res\LdacSource.rc" || exit /b 1
 
 set ENGINE="%OBJ%\log.obj" "%OBJ%\fifo.obj" "%OBJ%\source.obj" "%OBJ%\avrcp_vol.obj" "%OBJ%\capture.obj" "%OBJ%\aac.obj" ^
- "%OBJ%\status.obj" "%OBJ%\devices.obj" "%OBJ%\hfp_link.obj" "%OBJ%\fastpair.obj" "%OBJ%\intel_fw.obj" "%OBJ%\adapter.obj" "%OBJ%\abr.obj" "%OBJ%\prof.obj" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" "%OUT%\btstack.lib" ^
+ "%OBJ%\status.obj" "%OBJ%\devices.obj" "%OBJ%\hfp_link.obj" "%OBJ%\fastpair.obj" "%OBJ%\intel_fw.obj" "%OBJ%\adapter.obj" "%OBJ%\abr.obj" "%OBJ%\stretch.obj" "%OBJ%\prof.obj" "%OBJ%\ldaclib.obj" "%OBJ%\ldacBT.obj" "%OBJ%\ldacBT_abr.obj" "%OUT%\btstack.lib" ^
  setupapi.lib winusb.lib advapi32.lib user32.lib ole32.lib avrt.lib winmm.lib uuid.lib ^
  mfplat.lib mfuuid.lib wmcodecdspuuid.lib dbghelp.lib
 

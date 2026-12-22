@@ -21,6 +21,9 @@
 #define RSSI_WEAK           (-8)    // from here on a backlog is range, not a blip
 #define RSSI_HYSTERESIS     4       // a ceiling lifts this many dB above where it came down
 
+#define RSSI_VERY_WEAK      (-18)   // even 330k gets stuck now and then from here on ...
+#define RSSI_NOT_VERY_WEAK  (-12)   // ... and this is clear of it
+
 #define TROUBLE_MS          10      // backlog beyond the normal: something's stuck
 #define CLEAR_MS            8       // ... and below this it's fine again
 #define BLIP_MIN_MS         24      // backlog a strong link may reach without a step down:
@@ -77,6 +80,7 @@ AbrLinkLost(ABR *A)
 {
     A->RssiCount = 0;
     A->Ceiling = 0;
+    A->VeryWeak = false;
 }
 
 void
@@ -106,6 +110,7 @@ AbrRssi(ABR *A, uint64_t NowMs, int Rssi)
     }
     // The median: one odd reading doesn't move the bitrate.
     A->Rssi = Median3(A->RssiHist[0], A->RssiHist[1], A->RssiHist[2]);
+    A->VeryWeak = A->Rssi <= RSSI_VERY_WEAK || (A->VeryWeak && A->Rssi < RSSI_NOT_VERY_WEAK);
     for (i = 0; i < (int)(sizeof(g_Ceiling) / sizeof(g_Ceiling[0])); i++) {
         int lift = g_Ceiling[i].Level <= A->Ceiling ? RSSI_HYSTERESIS : 0;
         if (A->Rssi <= g_Ceiling[i].Rssi + lift - (lift ? 1 : 0)) {
@@ -124,6 +129,12 @@ static bool
 RssiKnown(const ABR *A, uint64_t NowMs)
 {
     return A->RssiRelative && A->RssiCount == 3 && NowMs - A->RssiAt <= RSSI_STALE_MS;
+}
+
+bool
+AbrVeryWeak(const ABR *A)
+{
+    return A->VeryWeak;
 }
 
 int

@@ -28,6 +28,7 @@
 #include "classic/btstack_sbc_bluedroid.h"
 #include "ldacBT.h"
 #include "abr.h"
+#include "stretch.h"
 #include "ldacsrc.h"
 
 #define A2DP_CODEC_SBC     0x00
@@ -88,6 +89,14 @@
 #define BACKLOG_CAP_MS       300   // unsent audio beyond this is dropped (see PumpCapBacklog)
 #define FIXED_WARN_DROPS     3     // this many stall drops within FIXED_WARN_S at a fixed LDAC
 #define FIXED_WARN_S         30    // bitrate: say once that Adaptive would step down
+// At the edge of range (AbrVeryWeak) radio stalls get longer than the lead-in:
+// while playing, the headset's buffer is grown to this by stretching the audio
+// (stretch.c), and shrunk again once the signal has been back for a while.
+#define WEAK_LEAD_MS         200
+#define WEAK_GROW_EVERY_MS   50     // one splice (5-20 ms) at most this often
+#define WEAK_SHRINK_EVERY_MS 100
+#define WEAK_BACK_MS         3000
+#define WEAK_FORCE_TRIES     8      // no good place to splice this many times: take the best there is
 // Low-latency mode (games, video): a short fixed lead-in, LDAC at 660k (fewer
 // packets to get out, so less backlog), stale audio dropped sooner.
 #define LOW_LATENCY_LEAD_MS  40
@@ -209,6 +218,11 @@ typedef struct {
     uint32_t    Silence;        // lead-in silence frames still to send
     uint32_t    FifoMin, FifoMax;
     uint32_t    LeadMs;
+    uint32_t    Extra;          // frames the headset's buffer holds beyond LeadMs (WEAK_LEAD_MS)
+    uint64_t    SpliceNext, StrongAt;
+    uint32_t    SpliceTries;
+    bool        Growing;        // for the log
+    STRETCH     Stretch;        // every frame goes through it on the way to the encoder
     bool        Measured, LagWarned;
     uint32_t    LagMax, AbrLag, RLagMax;
     uint64_t    WarmUntil;      // paused: the stream stays started until then
@@ -764,6 +778,13 @@ LeadAdapt(void)
     }
 }
 
+// What the headset's buffer holds: the lead-in and what was added since.
+static uint32_t
+LeadNow(void)
+{
+    return P.LeadMs + (P.Rate ? P.Extra * 1000 / P.Rate : 0);
+}
+
 // Adaptive LDAC: one look at the backlog per ABR_INTERVAL_MS (abr.c decides).
 static void
 AbrStep(uint64_t Now)
@@ -777,7 +798,7 @@ AbrStep(uint64_t Now)
     }
     P.Tx.AbrNext = Now + TICKS_PER_MS * ABR_INTERVAL_MS;
     P.AbrLag = 0;
-    if (AbrUpdate(&S.Abr, Now / TICKS_PER_MS, lagMs, ABR_SLACK_MS + pkt * 1000 / P.Rate, P.LeadMs)) {
+    if (AbrUpdate(&S.Abr, Now / TICKS_PER_MS, lagMs, ABR_SLACK_MS + pkt * 1000 / P.Rate, LeadNow())) {
         S.LdacEqmid = AbrApply(&P.Tx, S.Abr.Level);
         S.Abr.Level = LevelFromEqmid(S.LdacEqmid);
         LOG("LDAC ABR: %s -> %s (%s; send backlog %lu ms, RSSI %d)", EqmidName(before), EqmidName(S.LdacEqmid),
@@ -789,7 +810,13 @@ AbrStep(uint64_t Now)
 void
 SourceOnRssi(int Rssi)
 {
-    AbrRssi(&S.Abr, NowTicks() / TICKS_PER_MS, Rssi);
+    uint64_t now = NowTicks();
+    if (g_Set.FakeWeakSeconds && P.Bt) {
+        if (now - P.Start > TICKS_PER_SEC * 5 && now - P.Start < TICKS_PER_SEC * (5 + g_Set.FakeWeakSeconds)) {
+            Rssi = -24;
+        }
+    }
+    AbrRssi(&S.Abr, now / TICKS_PER_MS, Rssi);
 }
 
 // The stream is started and a capture run is on: set up the encoder, keep
@@ -798,7 +825,7 @@ SourceOnRssi(int Rssi)
 static void
 PumpBegin(void)
 {
-    uint32_t lead = P.Rate * P.LeadMs / 1000, level;
+    uint32_t lead = P.Rate * P.LeadMs / 1000 + P.Extra, level;
     uint64_t now = NowTicks();
 
     P.StartPending = false;
@@ -837,6 +864,10 @@ PumpBegin(void)
     level = FifoLevel(S.Fifo);
     P.Silence = (level < lead) ? lead - level : 0;
     P.Silence -= P.Silence % LDACBT_ENC_LSU;
+    StretchReset(&P.Stretch, P.Rate);
+    P.SpliceNext = P.StrongAt = 0;
+    P.SpliceTries = 0;
+    P.Growing = false;
     P.Jumps = 0;
     P.MaxStep = 0;
     P.FifoMin = MAXDWORD;
@@ -846,8 +877,14 @@ PumpBegin(void)
     P.StatsOverflows = FifoOverflows(S.Fifo);
     P.CapDrops = 0;
     P.FixedWarned = false;
-    LOG("lead-in %lu ms%s", P.LeadMs, g_Set.LeadMs ? " (--lead)" : g_Set.LowLatency ? " (low latency)" : " (auto)");
+    LOG("lead-in %lu ms%s", LeadNow(), g_Set.LeadMs ? " (--lead)" : g_Set.LowLatency ? " (low latency)" : " (auto)");
     RequestCanSend();
+}
+
+static bool
+WeakLeadAllowed(void)
+{
+    return !g_Set.LeadMs && !g_Set.LowLatency && P.LeadMs < WEAK_LEAD_MS;
 }
 
 static void
@@ -856,6 +893,8 @@ PumpStart(uint32_t Generation, uint32_t Rate)
     LeadAdapt();
     P.LeadMs = g_Set.LeadMs ? g_Set.LeadMs : g_Set.LowLatency ? LOW_LATENCY_LEAD_MS :
                S.AvCodec == A2DP_CODEC_AAC ? max(S.AutoLeadMs, LEAD_AAC_MIN_MS) : S.AutoLeadMs;
+    // Very weak signal already: start with the bigger buffer.
+    P.Extra = WeakLeadAllowed() && AbrVeryWeak(&S.Abr) ? Rate * (WEAK_LEAD_MS - P.LeadMs) / 1000 : 0;
     P.LagMax = P.AbrLag = P.RLagMax = 0;
     P.LagWarned = false;
     P.Active = true;
@@ -931,9 +970,9 @@ PumpMeasure(uint32_t Level)
         }
         P.AbrLag  = max(P.AbrLag, Level);
         P.RLagMax = max(P.RLagMax, Level);
-        if (!P.LagWarned && ms + 10 >= P.LeadMs) {
+        if (!P.LagWarned && ms + 10 >= LeadNow()) {
             P.LagWarned = true;
-            LOG("send backlog %lu ms reached the %lu ms lead-in: the headset may have run dry", ms, P.LeadMs);
+            LOG("send backlog %lu ms reached the %lu ms lead-in: the headset may have run dry", ms, LeadNow());
         }
     }
     if (P.Tx.Abr) {
@@ -948,7 +987,7 @@ PumpReport(void)
     uint32_t over = FifoOverflows(S.Fifo);
     uint32_t lagMs = (uint32_t)((uint64_t)P.RLagMax * 1000 / (P.Rate ? P.Rate : 1));
     bool verbose = now - P.Start < TICKS_PER_SEC * STATS_VERBOSE_S;
-    bool log = verbose || now >= P.StatsLogAt || P.Tx.MaxGapUs >= STATS_GAP_US || lagMs * 2 >= P.LeadMs ||
+    bool log = verbose || now >= P.StatsLogAt || P.Tx.MaxGapUs >= STATS_GAP_US || lagMs * 2 >= LeadNow() ||
                over != P.StatsOverflows;
 
     if (P.Bt && TxReport(&P.Tx, P.Start, P.Jumps, P.MaxStep, log)) {
@@ -958,7 +997,7 @@ PumpReport(void)
         }
         if (log) LOG("     FIFO %lu-%lu frames queued, %lu dropped, backlog max %lu ms, lead-in %lu ms, RSSI %s",
             P.FifoMin == MAXDWORD ? 0 : P.FifoMin, P.FifoMax, FifoOverflows(S.Fifo),
-            (uint32_t)((uint64_t)P.RLagMax * 1000 / (P.Rate ? P.Rate : 1)), P.LeadMs, rssi);
+            (uint32_t)((uint64_t)P.RLagMax * 1000 / (P.Rate ? P.Rate : 1)), LeadNow(), rssi);
         if (log) {
             if (!verbose && !P.StatsLogAt) {
                 LOG("     (stats every %u s from now on, and whenever a gap, backlog or drop stands out)",
@@ -984,7 +1023,8 @@ PumpReport(void)
 static bool
 HaveFrame(void)
 {
-    return P.Silence || FifoLevel(S.Fifo) >= LDACBT_ENC_LSU;
+    // Exactly when NextPcm has a block, or OnCanSend would ask for its turn for ever.
+    return P.Silence || StretchPending(&P.Stretch) >= LDACBT_ENC_LSU || FifoLevel(S.Fifo) >= LDACBT_ENC_LSU;
 }
 
 // Latency cap (the driver's sends blocked, so it never needed one). Past
@@ -996,7 +1036,7 @@ static void
 PumpCapBacklog(uint32_t Level)
 {
     uint32_t capMs = g_Set.LowLatency ? LOW_LATENCY_CAP_MS : BACKLOG_CAP_MS;
-    uint32_t cap = P.Rate * capMs / 1000, keep = P.Rate * P.LeadMs / 1000;
+    uint32_t cap = P.Rate * capMs / 1000 + P.Extra, keep = P.Rate * P.LeadMs / 1000 + P.Extra;
     uint64_t now;
 
     if (!P.Bt || !P.Rate || Level <= cap) {
@@ -1007,7 +1047,7 @@ PumpCapBacklog(uint32_t Level)
     now = NowTicks();
     if (now - P.CapLoggedAt >= TICKS_PER_SEC) {
         LOG("send backlog over %u ms (radio stall): dropped %lu ms of stale audio to stay on time",
-            capMs, (uint32_t)((uint64_t)P.CapDroppedFrames * 1000 / P.Rate));
+            capMs + P.Extra * 1000 / P.Rate, (uint32_t)((uint64_t)P.CapDroppedFrames * 1000 / P.Rate));
         P.CapDroppedFrames = 0;
         P.CapLoggedAt = now;
     }
@@ -1062,6 +1102,81 @@ SourceOnPacketsCompleted(void)
     }
 }
 
+static bool
+Feed(uint32_t Frames)
+{
+    int16_t pcm[LDACBT_ENC_LSU * 2];
+    if (Frames > LDACBT_ENC_LSU || !FifoPop(S.Fifo, pcm, Frames)) {
+        return false;
+    }
+    StretchPut(&P.Stretch, pcm, Frames);
+    return true;
+}
+
+// The next block to encode. At the edge of range this is where the headset's
+// buffer grows: every so often a few milliseconds are repeated, so more goes out
+// than the capture brings in. Once the signal is back they're skipped again.
+static bool
+NextPcm(int16_t *Pcm, uint32_t Level)
+{
+    uint32_t have = StretchPending(&P.Stretch), n;
+    uint64_t now;
+
+    if (have < LDACBT_ENC_LSU) {
+        uint64_t due;
+        bool weak = WeakLeadAllowed() && AbrVeryWeak(&S.Abr), grow, shrink;
+        uint32_t target = P.LeadMs < WEAK_LEAD_MS ? P.Rate * (WEAK_LEAD_MS - P.LeadMs) / 1000 : 0;
+
+        if (!Feed(LDACBT_ENC_LSU)) {
+            return false;
+        }
+        now = NowTicks();
+        if (weak) {
+            P.StrongAt = 0;
+        } else if (!P.StrongAt) {
+            P.StrongAt = now;
+        }
+        due = P.SpliceNext;
+        // Growing needs room on the air: not while a backlog is waiting.
+        grow = weak && P.Extra < target && now >= due && Level < P.Rate / 25;
+        shrink = !weak && P.Extra && now >= due && now - P.StrongAt >= TICKS_PER_MS * WEAK_BACK_MS &&
+                 Level >= P.Rate / 125 && Level < P.Rate / 25;
+        if (grow) {
+            n = StretchGrow(&P.Stretch, ++P.SpliceTries >= WEAK_FORCE_TRIES);
+            if (n) {
+                if (!P.Growing) {
+                    LOG("very weak signal (RSSI %d): growing the headset's buffer from %lu to %u ms", g_LastRssi,
+                        LeadNow(), WEAK_LEAD_MS);
+                }
+                P.Growing = true;
+                P.Extra += n;
+                P.SpliceTries = 0;
+                P.SpliceNext = now + TICKS_PER_MS * WEAK_GROW_EVERY_MS;
+                if (P.Extra >= target) {
+                    LOG("headset's buffer grown to %lu ms", LeadNow());
+                }
+            }
+        } else if (shrink) {
+            // Skipping needs to see ahead: take what this capture period brought.
+            while (StretchPending(&P.Stretch) < P.Rate / 80 && Feed(LDACBT_ENC_LSU)) { }
+            n = StretchShrink(&P.Stretch, ++P.SpliceTries >= WEAK_FORCE_TRIES);
+            if (n) {
+                if (P.Growing || P.Extra >= target) {
+                    LOG("signal is back (RSSI %d): shrinking the headset's buffer from %lu ms", g_LastRssi, LeadNow());
+                }
+                P.Growing = false;
+                P.Extra -= min(n, P.Extra);
+                P.SpliceTries = 0;
+                P.SpliceNext = now + TICKS_PER_MS * WEAK_SHRINK_EVERY_MS;
+                if (!P.Extra) {
+                    LOG("headset's buffer back to %lu ms", P.LeadMs);
+                }
+            }
+        }
+    }
+    return StretchTake(&P.Stretch, Pcm);
+}
+
 // CAN_SEND_MEDIA_PACKET_NOW: encode until one media packet went out.
 static void
 OnCanSend(void)
@@ -1091,7 +1206,7 @@ OnCanSend(void)
         if (P.Silence) {
             memset(pcm, 0, sizeof(pcm));
             P.Silence -= LDACBT_ENC_LSU;
-        } else if (FifoPop(S.Fifo, pcm, LDACBT_ENC_LSU)) {
+        } else if (NextPcm(pcm, level)) {
             PcmCheck(pcm);
         } else {
             break;
@@ -1334,10 +1449,10 @@ Housekeep(btstack_timer_source_t *T)
     if (!P.Bt && S.SigConnected && g_AclHandle != 0xFFFF && (now / TICKS_PER_MS / HOUSEKEEP_MS) % 20 == 0) {
         gap_read_rssi(g_AclHandle);
     }
-    // Adaptive needs it sooner. From here, never from OnCanSend: a command sent
+    // Range needs it sooner (AbrRssi, AbrVeryWeak). From here, never from OnCanSend: a command sent
     // between BTstack's go-ahead and our packet can cost the packet its slot
     // (send status 0x57, and the stream had to reconnect).
-    if (P.Bt && P.Tx.Abr && g_AclHandle != 0xFFFF && now >= S.RssiNext) {
+    if (P.Bt && g_AclHandle != 0xFFFF && now >= S.RssiNext) {
         S.RssiNext = now + TICKS_PER_MS * (ABR_RSSI_MS - HOUSEKEEP_MS / 2);
         gap_read_rssi(g_AclHandle);         // SourceOnRssi gets the answer
     }
@@ -1943,7 +2058,7 @@ SourcePublish(void)
     st->PktPerSec = state == LinkStreaming ? S.StatPkts : 0;
     st->AirKbps = state == LinkStreaming ? S.StatAirKbps : 0;
     st->BacklogMs = S.StatBacklogMs;
-    st->LeadMs = P.LeadMs;
+    st->LeadMs = LeadNow();
     st->Rssi = g_LastRssi;
     st->HeadsetVolume = S.SigConnected ? AvrcpHeadsetVolume() : -1;
     st->Reconnects = S.Reconnects;

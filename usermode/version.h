@@ -3,5 +3,5 @@
 #pragma once
 #define LDAC_VER_MAJOR  0
 #define LDAC_VER_MINOR  4
-#define LDAC_VER_PATCH  0
-#define LDAC_VERSION    "0.4.0"
+#define LDAC_VER_PATCH  1
+#define LDAC_VERSION    "0.4.1"
