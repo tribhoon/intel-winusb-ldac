@@ -364,6 +364,14 @@ Should a stall still happen:
 
 `--pklg` plus `--btlog` capture the details.
 
+## Sleep, and an adapter that drops out
+
+When the adapter drops off USB, Windows sets it up again within seconds, but the open handle stays
+dead (seen 16 minutes after a wake-up, 2026-12-25). LdacSource then stops with `the Bluetooth adapter
+is gone` in the log, and the tray starts it again, turned on or off as it was. It gives up after five
+times in a row. With no adapter at all, the tray waits for one. After every wake-up it also checks that
+the controller still answers. The console app only exits (code 5). `--fake-lost <s>` tests it.
+
 ## Adaptive bitrate
 
 `abr.c` picks 990, 660, 492, 396 or 330 kbps (`--quality auto`, the default). It replaces Sony's

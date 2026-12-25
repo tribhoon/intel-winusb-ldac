@@ -100,6 +100,7 @@ typedef struct _SETTINGS {
     bool     BtLog;              // BTstack info log lines into our log
     bool     DefaultSwitch;      // with --device: make it the default output while connected
     bool     MuteSilences;       // muting the mirrored output silences the headset (default on)
+    bool     StartOff;           // start turned off (the tray, starting again)
     uint32_t FakeHangSeconds;    // tests: release a pretended hang this often (HangRelease)
     uint32_t FakeWeakSeconds;    // tests: this long after the first reading, pretend the signal is at -24
     uint32_t MaxInFlight;        // media packets the controller may hold at once; 0 = no limit (default)
@@ -327,6 +328,7 @@ typedef enum {
     CmdLowLatency,       // Arg: 1 on, 0 off
     CmdAdaptive,         // Arg: 1 on, 0 off
     CmdLead,             // Arg: headset buffer in ms, 0 = automatic
+    CmdWoke,             // the PC woke from sleep: check the controller
     CmdMuteSilences,     // Arg: 1 on, 0 off
     CmdScan,             // Arg: seconds
 
@@ -340,6 +342,7 @@ typedef enum {
 bool     EngineParseArgs(int argc, char **argv, bool *List);
 void     EngineSetDefaults(void);
 void     EngineOpenLog(void);                   // LdacSource.log next to the exe; cd there
+#define EXIT_ADAPTER_LOST 5     // EngineMain: the adapter dropped off USB
 int      EngineMain(void);                      // runs until shutdown; returns the exit code
 void     EnginePost(ENGINE_CMD Cmd, int Arg, const char *Str);   // any thread; dropped if not running
 bool     EngineRunning(void);

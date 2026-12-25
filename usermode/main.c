@@ -53,6 +53,8 @@ static btstack_timer_source_t g_RunTimer;
 static char     g_ExeDir[MAX_PATH];
 static char     g_ErrorMsg[200];          // why the engine stopped, for the tray
 static bool     g_SourceReady;            // SourceInit ran
+static bool     g_AdapterLost;            // the USB handle died under us: EXIT_ADAPTER_LOST
+static uint32_t g_FakeLostSeconds;        // --fake-lost: tests
 static uint32_t g_ScanSeconds;            // --scan: search for headsets at start
 static uint32_t g_LeScanSeconds;          // --lescan: log LE advertisements (diagnostics)
 
@@ -250,6 +252,7 @@ PrintUsage(void)
            "  --flush <ms>         flush undelivered packets after this long (default 500, max 1280; 0 = never)\n"
            "  --inflight <n>       media packets the controller may hold at once (default 0 = no limit; 2 is too few for 990k)\n"
            "  --fake-hang <s>      test: every <s> seconds, act as if the headset had stopped acknowledging\n"
+           "  --fake-lost <s>      test: act as if the adapter had dropped off USB after <s> seconds\n"
            "  --fake-weak <s>      test: pretend the signal is very weak for the first <s> seconds, after 5\n"
            "  --for <s>            exit cleanly after <s> seconds (scripts, tests)\n"
            "  --scan <s>           search for headsets for <s> seconds at start (results in the log)\n"
@@ -364,6 +367,11 @@ EngineParseArgs(int argc, char **argv, bool *List)
         } else if (!strcmp(a, "--fake-hang") && v) {
             g_Set.FakeHangSeconds = (uint32_t)atoi(v);
             i++;
+        } else if (!strcmp(a, "--fake-lost") && v) {
+            g_FakeLostSeconds = (uint32_t)atoi(v);
+            i++;
+        } else if (!strcmp(a, "--off")) {
+            g_Set.StartOff = true;          // the tray, starting again while turned off
         } else if (!strcmp(a, "--fake-weak") && v) {
             g_Set.FakeWeakSeconds = (uint32_t)atoi(v);
             i++;
@@ -397,11 +405,63 @@ static void DumpPacket(uint8_t t, uint8_t in, uint8_t *p, uint16_t l) { UNUSED(t
 static char g_HeldBack[4][160];
 static int  g_HeldBackN;
 
+static void ExitLoop(void);
+
+// The adapter dropped off USB (a sleep, a reset, unplugged). Windows gives it
+// a new device, but our handle stays dead for good, so stop; the tray starts
+// again with a fresh one.
+static void
+AdapterLost(const char *Why)
+{
+    if (g_AdapterLost) {
+        return;
+    }
+    g_AdapterLost = true;
+    LOG("the Bluetooth adapter is gone (%s): stopping", Why);
+    ExitLoop();
+}
+
+// The WinUSB transport's errors are all we hear of a dead handle. BTstack
+// re-submits a failed ACL read at once, thousands of times a second, so those
+// only count when they keep coming, and few of them are logged. The event read
+// isn't retried, and a failed submit or command leaves the transport stuck.
+// True: don't log this one.
+#define ACL_ERRORS_LOST 50      // in a second
+static bool
+OnUsbError(const char *Msg)
+{
+    static uint64_t since;
+    static uint32_t count;
+    uint64_t now = NowTicks();
+    bool fatal = strstr(Msg, "usb_process_event_in: error") || strstr(Msg, "winusb last error") ||
+                 strstr(Msg, "winusb: last error");
+
+    if (!fatal && !strstr(Msg, "usb_process_acl_in: error")) {
+        return false;
+    }
+    if (now - since > TICKS_PER_SEC) {
+        since = now;
+        count = 0;
+    }
+    count++;
+    if (g_Working && (fatal || count >= ACL_ERRORS_LOST)) {
+        if (!g_AdapterLost && count <= 3) {
+            LOG("btstack error: %s", Msg);
+        }
+        AdapterLost(fatal ? "a USB transfer failed" : "USB reads keep failing");
+        return true;
+    }
+    return count > 3;
+}
+
 static void
 DumpMessage(int Level, const char *Format, va_list Args)
 {
     char buf[512];
     vsnprintf(buf, sizeof(buf), Format, Args);
+    if (Level == HCI_DUMP_LOG_LEVEL_ERROR && OnUsbError(buf)) {
+        return;
+    }
     if (!g_Working && (strstr(buf, "usb_try_open_device: last error") || strstr(buf, "usb_open: Device open failed"))) {
         snprintf(g_HeldBack[g_HeldBackN % 4], sizeof(g_HeldBack[0]), "%s", buf);
         g_HeldBackN++;
@@ -485,6 +545,70 @@ StartShutdown(void *Ctx)
         SourceShutdown(AfterSourceShutdown);
     } else {
         ExitLoop();
+    }
+}
+
+static void
+FakeLost(btstack_timer_source_t *T)
+{
+    int i;
+    UNUSED(T);
+    LOG("--fake-lost: failing USB reads");
+    for (i = 0; i < 1000; i++) {
+        log_error("usb_process_acl_in: error reading");
+    }
+}
+
+// The PC woke up. The controller may have lost its firmware or hang without
+// any USB error, so see that it still answers a command.
+#define WAKE_TICK_MS 500
+#define WAKE_TICKS   10
+static btstack_timer_source_t g_WakeTimer;
+static int  g_WakeLeft;         // ticks left to answer in, 0 = not checking
+static bool g_WakeSent;
+
+static void
+WakeTick(btstack_timer_source_t *T)
+{
+    if (!g_WakeLeft || g_ShuttingDown) {
+        return;
+    }
+    if (--g_WakeLeft == 0) {
+        AdapterLost("the controller doesn't answer since the PC woke up");
+        return;
+    }
+    if (!g_WakeSent && hci_can_send_command_packet_now()) {
+        g_WakeSent = true;
+        hci_send_cmd(&hci_read_bd_addr);
+    }
+    btstack_run_loop_set_timer_handler(T, WakeTick);
+    btstack_run_loop_set_timer(T, WAKE_TICK_MS);
+    btstack_run_loop_add_timer(T);
+}
+
+static void
+WakeCheck(void)
+{
+    if (!g_Working || g_WakeLeft) {
+        return;
+    }
+    g_WakeLeft = WAKE_TICKS + 1;
+    g_WakeSent = false;
+    WakeTick(&g_WakeTimer);
+}
+
+static void
+WakeAnswer(const uint8_t *Packet, uint16_t Size)
+{
+    if (!g_WakeLeft || !g_WakeSent || Size < 6 || little_endian_read_16(Packet, 3) != hci_read_bd_addr.opcode) {
+        return;
+    }
+    g_WakeLeft = 0;
+    btstack_run_loop_remove_timer(&g_WakeTimer);
+    if (Packet[5]) {
+        AdapterLost("the controller lost its firmware while the PC slept");
+    } else {
+        LOG("the controller answers after the wake-up");
     }
 }
 
@@ -643,6 +767,10 @@ HciHandler(uint8_t PacketType, uint16_t Channel, uint8_t *Packet, uint16_t Size)
         }
         break;
 
+    case HCI_EVENT_COMMAND_COMPLETE:
+        WakeAnswer(Packet, Size);
+        break;
+
     case HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS:
         SourceOnPacketsCompleted();
         break;
@@ -786,6 +914,9 @@ FirmwareDone(int Result)
     AvrcpInit();
     HfpInit();
     FastPairInit();
+    if (g_Set.StartOff) {
+        gap_connectable_control(0);     // registering the services turned it on again
+    }
 
     hci_power_control(HCI_POWER_ON);
 }
@@ -930,6 +1061,9 @@ RunCommands(void *Ctx)
             } else {
                 g_Set.LeadMs = (uint32_t)cmds[i].Arg;
             }
+            break;
+        case CmdWoke:
+            WakeCheck();
             break;
         case CmdMuteSilences:
             g_Set.MuteSilences = cmds[i].Arg != 0;
@@ -1079,6 +1213,12 @@ EngineMain(void)
         btstack_run_loop_set_timer(&g_RunTimer, g_RunSeconds * 1000);
         btstack_run_loop_add_timer(&g_RunTimer);
     }
+    if (g_FakeLostSeconds) {
+        static btstack_timer_source_t t;
+        btstack_run_loop_set_timer_handler(&t, FakeLost);
+        btstack_run_loop_set_timer(&t, g_FakeLostSeconds * 1000);
+        btstack_run_loop_add_timer(&t);
+    }
 
 
     AdapterFind(&g_Adapter);
@@ -1105,7 +1245,9 @@ EngineMain(void)
     if (g_Set.PacketLog) {
         hci_dump_windows_fs_close();
     }
-    if (g_ExitCode && !g_ErrorMsg[0]) {
+    if (g_AdapterLost && !g_ShuttingDown) {
+        g_ExitCode = EXIT_ADAPTER_LOST;     // the tray says so if it can't start again
+    } else if (g_ExitCode && !g_ErrorMsg[0]) {
         SetError("LdacSource stopped (see the log).");
     }
 

@@ -85,6 +85,12 @@ static int       g_Hover = HIT_NONE, g_Pressed = HIT_NONE;
 static bool      g_Tracking;
 static bool      g_EngineAlive;          // EngineMain is running on the main thread
 static int       g_After = AFTER_NONE;
+// The adapter dropped off USB: start again, but not for ever.
+#define LOST_MAX        5               // times in a row, each within LOST_QUICK_MS
+#define LOST_QUICK_MS   60000
+static int       g_LostCount;           // --lost: which of those restarts this is, 0 none
+static ULONGLONG g_EngineSince;
+static bool      g_WasOff;              // turned off, as last seen while the engine ran
 static bool      g_QuitAfterSwitch;      // Quit: exit once the adapter is back with Windows
 static bool      g_Elevated;             // started elevated (the logon task): no UAC prompts
 static bool      g_TaskOn;               // the logon task is registered
@@ -1302,13 +1308,16 @@ OpenLog(void)
 // Starts this exe again (after the adapter switched, or to retry), then
 // quits; the new copy waits for this one's mutex.
 static void
-Relaunch(void)
+Relaunch(int Lost = 0)
 {
-    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 64], lost[32] = L"";
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
     GetModuleFileNameW(NULL, exe, MAX_PATH);
-    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" --relaunch", exe);
+    if (Lost) {
+        swprintf(lost, ARRAYSIZE(lost), L" --lost %d%s", Lost, g_WasOff ? L" --off" : L"");
+    }
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" --relaunch%s", exe, lost);
     LOG("tray: starting again");
     if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         CloseHandle(pi.hThread);
@@ -2076,6 +2085,11 @@ OnStatus(void)
 
 
     // Notifications: a headset that stays gone, coming back after that, the engine stopping.
+    if (g_St.State == LinkOff) {
+        g_WasOff = g_Ui.HeadsetAddr[0] != 0;    // else just none chosen yet
+    } else if (g_St.State == LinkConnecting || g_St.State == LinkConnected || g_St.State == LinkStreaming) {
+        g_WasOff = false;
+    }
     if (g_St.State != prev) {
         bool linked = Linked(), wasLinked = prev == LinkStreaming || prev == LinkConnected;
         if (linked) {
@@ -2090,7 +2104,7 @@ OnStatus(void)
             g_WasConnected = true;
         } else if (wasLinked && g_St.State == LinkConnecting) {
             SetTimer(g_Wnd, TIMER_LOST, LOST_NOTIFY_MS, NULL);
-        } else if (g_St.State == LinkError) {
+        } else if (g_St.State == LinkError && (!g_LostCount || g_LostCount >= LOST_MAX)) {
             WCHAR msg[200];
             Wide(g_St.Message, msg, ARRAYSIZE(msg));
             Balloon(L"LdacSource stopped", msg);
@@ -2158,7 +2172,7 @@ WndProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
             EnginePost(CmdConnect, 0, NULL);
         } else if (Wp == IDM_DISCONNECT_ONLY) {
             EnginePost(CmdDisconnect, 0, NULL);
-        } else if (Wp == IDM_TOGGLE || Wp == IDM_USELDAC) {
+        } else if (Wp == IDM_TOGGLE || Wp == IDM_USELDAC || Wp == IDM_RESTART) {
             Command((int)Wp);
         } else if (Wp == IDM_SCAN) {
             g_ScanAsked = true;
@@ -2190,6 +2204,16 @@ WndProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
         } else if (g_After == AFTER_GIVEBACK) {
             g_After = AFTER_NONE;
             StartSwitch(false);
+        } else if ((int)Wp == EXIT_ADAPTER_LOST || (Wp && g_LostCount)) {
+            // Lost, or it didn't come up right after that.
+            int n = GetTickCount64() - g_EngineSince > LOST_QUICK_MS && (int)Wp == EXIT_ADAPTER_LOST ? 1 :
+                    g_LostCount + 1;
+            if (n <= LOST_MAX) {
+                Relaunch(n);
+            } else {
+                LOG("tray: the adapter keeps dropping out; not trying again");
+                SetState(LinkError, "The Bluetooth adapter keeps dropping out (see the log). Restart tries again.");
+            }
         }
         return 0;
 
@@ -2317,6 +2341,15 @@ WndProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
         }
         return 0;
 
+    case WM_POWERBROADCAST:
+        if (Wp == PBT_APMSUSPEND) {
+            LOG("tray: the PC goes to sleep");
+        } else if (Wp == PBT_APMRESUMEAUTOMATIC) {
+            LOG("tray: the PC woke up");
+            EnginePost(CmdWoke, 0, NULL);
+        }
+        return TRUE;
+
     case WM_ENDSESSION:
         if (Wp && g_EngineAlive) {
             // Logoff or shutdown: SUSPEND, disconnect, default output back.
@@ -2423,6 +2456,8 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
     for (i = 1; i < __argc && nargs < 63; i++) {
         if (!strcmp(__argv[i], "--relaunch")) {
             relaunch = true;
+        } else if (!strcmp(__argv[i], "--lost") && i + 1 < __argc) {
+            g_LostCount = atoi(__argv[++i]);
         } else if (!strcmp(__argv[i], "--show")) {
             show = true;
         } else if (!strcmp(__argv[i], "--quit")) {
@@ -2506,6 +2541,7 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
     g_Ui.MuteSilences = g_Set.MuteSilences;
     g_Ui.Adaptive = g_Set.Adaptive;
     g_Ui.BufferMs = g_Set.LeadMs;
+    g_WasOff = g_Set.StartOff;
 
     snprintf(g_Ui.HeadsetAddr, sizeof(g_Ui.HeadsetAddr), "%s", g_Set.RemoteAddr);
     Remember(g_Ui.HeadsetAddr, g_Ui.HeadsetName);
@@ -2523,17 +2559,23 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
     }
 
     // The adapter re-enumerates for a few seconds after a driver switch.
+    // After it dropped off USB, let it settle first, longer each time.
+    if (g_LostCount) {
+        WaitForSingleObject(ui, 1000 * g_LostCount);
+    }
     owner = AdapterOwner();
-    for (i = 0; i < 16 && owner == ADAPTER_NONE; i++) {
-        Sleep(500);
+    for (i = 0; i < 16 && owner == ADAPTER_NONE && WaitForSingleObject(ui, 500) == WAIT_TIMEOUT; i++) {
         owner = AdapterOwner();
     }
-    if (owner == ADAPTER_WINUSB && ConsoleCopyRunning()) {
+    if (WaitForSingleObject(ui, 0) == WAIT_OBJECT_0) {
+        // quit meanwhile
+    } else if (owner == ADAPTER_WINUSB && ConsoleCopyRunning()) {
         LOG("tray: the console LdacSource.exe is running and has the adapter");
         SetState(LinkError, "The console LdacSource is running and has the adapter. Close it, then Restart.");
     } else if (owner == ADAPTER_WINUSB) {
         int rc;
         g_EngineAlive = true;
+        g_EngineSince = GetTickCount64();
         rc = EngineMain();
         SetEvent(g_EngineDone);
         PostMessageW(g_Wnd, WM_APP_ENGINE_DONE, (WPARAM)rc, 0);
@@ -2554,7 +2596,14 @@ WinMain(HINSTANCE Inst, HINSTANCE Prev, LPSTR CmdLine, int Show)
         }
     } else {
         LOG("tray: no USB Bluetooth adapter found");
-        SetState(LinkError, "No USB Bluetooth adapter found.");
+        SetState(LinkError, "No USB Bluetooth adapter found. LdacSource starts again once there is one.");
+        while (WaitForSingleObject(ui, 3000) == WAIT_TIMEOUT) {
+            if (AdapterOwner() != ADAPTER_NONE) {
+                LOG("tray: a Bluetooth adapter is there now");
+                PostMessageW(g_Wnd, WM_APP_COMMAND, IDM_RESTART, 0);
+                break;
+            }
+        }
     }
 
     WaitForSingleObject(ui, INFINITE);

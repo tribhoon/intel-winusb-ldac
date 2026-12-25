@@ -2456,6 +2456,7 @@ SourceInit(PCM_FIFO *Fifo, void *WakeEvent)
     memset(&S, 0, sizeof(S));
     memset(&P, 0, sizeof(P));
     S.Fifo = Fifo;
+    S.UserOff = g_Set.StartOff;
     S.AutoLeadMs = LEAD_AUTO_START_MS;
     S.LdacEqmid = LDACBT_EQMID_HQ;
     AbrInit(&S.Abr);
