@@ -370,7 +370,12 @@ When the adapter drops off USB, Windows sets it up again within seconds, but the
 dead (seen 16 minutes after a wake-up, 2026-12-25). LdacSource then stops with `the Bluetooth adapter
 is gone` in the log, and the tray starts it again, turned on or off as it was. It gives up after five
 times in a row. With no adapter at all, the tray waits for one. After every wake-up it also checks that
-the controller still answers. The console app only exits (code 5). `--fake-lost <s>` tests it.
+the controller still answers.
+The console app only exits (code 5). `--fake-lost <s>` tests it.
+
+The adapter keeps its power while the PC sleeps, and with it the link (up to 20 minutes seen). So the
+tray disconnects the headset before the sleep, which lets it turn itself off or go to another device,
+and connects again on waking: every 5 s for 2 minutes, however long the headset was gone before.
 
 ## Adaptive bitrate
 

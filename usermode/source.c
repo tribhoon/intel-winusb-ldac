@@ -78,6 +78,8 @@
 #define RECONNECT_FAST_FOR_S 120   // ... for this long, then
 #define RECONNECT_SLOW_MS    30000 // this often,
 #define RECONNECT_IDLE_AFTER_S 600 // and after this long
+#define SLEEP_ACL_GRACE_MS   300   // going to sleep: close the ACL this long after its channels
+#define SLEEP_GIVE_UP_MS     30000 // still awake this long after "going to sleep": carry on
 #define RECONNECT_IDLE_MS    60000 // this often (the headset usually connects to us when it's turned on)
 #define SHUTDOWN_WAIT_MS     1500
 #define PCM_JUMP             8192
@@ -126,6 +128,8 @@ static struct {
     uint8_t     Refused;                // REFUSED_*: codecs that failed on this link (until it drops)
     bool        Relinking;              // we dropped the link on purpose (Relink)
     bool        UserOff;                // turned off from the tray: stay disconnected
+    bool        Asleep;                 // UserOff, but only while the PC sleeps
+    uint32_t    AsleepTicks;            // Housekeep runs since
     uint64_t    DropAclAt;              // ticks: turned off, but the ACL is still up: close it then
     bool        Started;                // the controller is up (SourceStartConnecting)
     bool        NoHeadset;              // none chosen yet (first run): the tray's search picks one
@@ -1470,7 +1474,7 @@ HandleLinkLost(void)
     bool relink = S.Relinking;
 
     if (S.UserOff) {
-        LOG("headset disconnected (turned off in the tray)");
+        LOG("headset disconnected (%s)", S.Asleep ? "the PC goes to sleep" : "turned off in the tray");
     } else if (!relink) {
         LOG("headset link lost; reconnecting");
     }
@@ -1533,14 +1537,23 @@ Housekeep(btstack_timer_source_t *T)
     // L2CAP channel a minute), so the headset would stay tied to us. Close it.
     if (S.UserOff && g_AclHandle != 0xFFFF) {
         if (!S.DropAclAt) {
-            S.DropAclAt = now + TICKS_PER_MS * OFF_ACL_GRACE_MS;
+            S.DropAclAt = now + TICKS_PER_MS * (S.Asleep ? SLEEP_ACL_GRACE_MS : OFF_ACL_GRACE_MS);
         } else if (now >= S.DropAclAt) {
-            LOG("turned off: closing the link to the headset");
+            LOG("%s: closing the link to the headset", S.Asleep ? "going to sleep" : "turned off");
             gap_disconnect(g_AclHandle);
             S.DropAclAt = now + TICKS_PER_SEC * 3;     // again, should it still be up then
         }
     } else {
         S.DropAclAt = 0;
+    }
+    if (S.Asleep) {
+        if (!S.SigConnected && g_AclHandle == 0xFFFF) {
+            EngineSlept();
+        }
+        // Still running: the sleep was called off and nobody said so.
+        if (++S.AsleepTicks > SLEEP_GIVE_UP_MS / HOUSEKEEP_MS) {
+            SourceWake();
+        }
     }
     // Paging the headset waits while a headset search has the radio.
     if (!S.SigConnected && !S.Connecting && S.ReconnectAt && now >= S.ReconnectAt && !DevicesBusy()) {
@@ -1839,7 +1852,7 @@ A2dpHandler(uint8_t PacketType, uint16_t Channel, uint8_t *Packet, uint16_t Size
         }
         S.RestoreDefaultAt = 0;
         if (S.UserOff) {
-            LOG("headset connected while turned off in the tray: disconnecting");
+            LOG("headset connected while turned off%s: disconnecting", S.Asleep ? " for the sleep" : " in the tray");
             a2dp_source_disconnect(cid);
             break;
         }
@@ -2134,7 +2147,7 @@ void
 SourcePublish(void)
 {
     STATUS *st;
-    LINK_STATE state = S.Shutdown ? LinkStopping : !S.Started ? LinkStarting : (S.UserOff || S.NoHeadset) && !S.SigConnected ? LinkOff :
+    LINK_STATE state = S.Shutdown ? LinkStopping : !S.Started ? LinkStarting : ((S.UserOff && !S.Asleep) || S.NoHeadset) && !S.SigConnected ? LinkOff :
                        !S.SigConnected || S.Av == AvIdle || S.Av == AvConfiguring ? LinkConnecting :
                        P.Bt ? LinkStreaming : LinkConnected;
     uint64_t now = NowTicks();
@@ -2240,6 +2253,58 @@ SourceSetEnabled(bool On)
             AvrcpDisconnect();
             a2dp_source_disconnect(S.A2dpCid);
         }
+    }
+    SourcePublish();
+}
+
+// The PC goes to sleep. The adapter keeps its power and would hold the link:
+// the headset stays awake for nothing, and tied to us. The default output
+// stays as it is, for the reconnect. EngineSlept() once the link is closed.
+void
+SourceSleep(void)
+{
+    if (S.Shutdown || S.UserOff) {
+        EngineSlept();
+        return;
+    }
+    S.Asleep = S.UserOff = true;
+    S.AsleepTicks = 0;
+    gap_connectable_control(0);
+    S.ReconnectAt = 0;
+    HfpDisconnect();
+    FastPairDisconnect();
+    if (S.SigConnected && S.A2dpCid) {
+        LOG("disconnecting the headset for the sleep");
+        PumpStopBt(true);
+        AvrcpDisconnect();
+        a2dp_source_disconnect(S.A2dpCid);
+    } else if (g_AclHandle == 0xFFFF) {
+        EngineSlept();
+    }
+}
+
+// Awake again: look for the headset often, however long it has been gone.
+void
+SourceWake(void)
+{
+    if (S.Shutdown || (S.UserOff && !S.Asleep)) {
+        return;
+    }
+    if (S.Asleep) {
+        S.Asleep = S.UserOff = false;
+        gap_connectable_control(1);
+        if (g_Set.DefaultSwitch) {
+            S.RestoreDefaultAt = NowTicks() + TICKS_PER_SEC * DEFAULT_RESTORE_S;
+        }
+    }
+    if (S.SigConnected) {
+        S.RestoreDefaultAt = 0;
+        return;
+    }
+    S.LostAt = NowTicks();
+    AbrLinkLost(&S.Abr);
+    if (!S.Connecting) {
+        ScheduleReconnect(0);
     }
     SourcePublish();
 }

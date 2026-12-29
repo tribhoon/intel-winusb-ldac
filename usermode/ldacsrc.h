@@ -180,6 +180,9 @@ extern int      g_LastRssi;
 
 // Called from the UI's command queue (main.c), on the BTstack thread.
 void     SourceSetEnabled(bool On);                      // off: disconnect and stay disconnected
+void     SourceSleep(void);                      // disconnect while the PC sleeps, then EngineSlept()
+void     SourceWake(void);                       // and connect again
+void     EngineSlept(void);
 void     SourceSetQuality(uint32_t Quality);             // LdacQuality value; restarts the encoder
 void     SourceSetCodec(uint32_t Codec);                 // CODEC_PREF_*; reconnects if that changes the codec
 void     SourceSetAacKbps(uint32_t Kbps);                // restarts the AAC encoder
@@ -328,6 +331,7 @@ typedef enum {
     CmdLowLatency,       // Arg: 1 on, 0 off
     CmdAdaptive,         // Arg: 1 on, 0 off
     CmdLead,             // Arg: headset buffer in ms, 0 = automatic
+    CmdSleep,            // the PC goes to sleep (EngineSleep)
     CmdWoke,             // the PC woke from sleep: check the controller
     CmdMuteSilences,     // Arg: 1 on, 0 off
     CmdScan,             // Arg: seconds
@@ -345,6 +349,7 @@ void     EngineOpenLog(void);                   // LdacSource.log next to the ex
 #define EXIT_ADAPTER_LOST 5     // EngineMain: the adapter dropped off USB
 int      EngineMain(void);                      // runs until shutdown; returns the exit code
 void     EnginePost(ENGINE_CMD Cmd, int Arg, const char *Str);   // any thread; dropped if not running
+void     EngineSleep(uint32_t TimeoutMs);       // other thread: waits until the headset is let go
 bool     EngineRunning(void);
 const char *ExeDir(void);
 

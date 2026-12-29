@@ -2344,6 +2344,7 @@ WndProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     case WM_POWERBROADCAST:
         if (Wp == PBT_APMSUSPEND) {
             LOG("tray: the PC goes to sleep");
+            EngineSleep(1500);          // Windows gives us 2 s
         } else if (Wp == PBT_APMRESUMEAUTOMATIC) {
             LOG("tray: the PC woke up");
             EnginePost(CmdWoke, 0, NULL);

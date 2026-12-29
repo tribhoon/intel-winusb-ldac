@@ -1062,8 +1062,18 @@ RunCommands(void *Ctx)
                 g_Set.LeadMs = (uint32_t)cmds[i].Arg;
             }
             break;
+        case CmdSleep:
+            if (g_Working && g_SourceReady) {
+                SourceSleep();
+            } else {
+                EngineSlept();
+            }
+            break;
         case CmdWoke:
             WakeCheck();
+            if (g_Working && g_SourceReady) {
+                SourceWake();
+            }
             break;
         case CmdMuteSilences:
             g_Set.MuteSilences = cmds[i].Arg != 0;
@@ -1117,6 +1127,27 @@ EnginePost(ENGINE_CMD Cmd, int Arg, const char *Str)
     ReleaseSRWLockExclusive(&g_CmdLock);
 }
 
+static HANDLE g_Slept;
+
+void
+EngineSlept(void)
+{
+    SetEvent(g_Slept);
+}
+
+void
+EngineSleep(uint32_t TimeoutMs)
+{
+    if (!g_EngineRunning) {
+        return;
+    }
+    ResetEvent(g_Slept);
+    EnginePost(CmdSleep, 0, NULL);
+    if (WaitForSingleObject(g_Slept, TimeoutMs) == WAIT_TIMEOUT) {
+        LOG("the headset wasn't disconnected in %lu ms: sleeping anyway", TimeoutMs);
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 // Runs from the exe's folder (link keys btstack_*.tlv, firmware, log) and
@@ -1164,6 +1195,7 @@ EngineMain(void)
 
     g_Wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_Exited = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_Slept = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!FifoInit(&g_Fifo, FIFO_FRAMES)) {
         LOG("out of memory");
         SetError("Out of memory.");
